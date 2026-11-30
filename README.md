@@ -33,6 +33,19 @@ Real local inference uses vLLM's GPU-local prefix cache. Distributed Mooncake tr
 
 Reactive scaling samples every five seconds. Three pressure samples request one more replica; 120 seconds of low demand permit draining one. Pending replicas count toward capacity, and stale telemetry prevents scale-down. Real laptop bounds are one replica; the explicit simulation profile has four synthetic worker slots for scaling tests. Kubernetes uses ordinary `nvidia.com/gpu` allocation and checkpoint-locality node preferences.
 
+## Code structure
+
+The diagram's boxes are separate responsibilities inside three running applications. Stable entry points remain `inference.gateway:app`, `inference.controller:app`, and `inference.worker:app`.
+
+| Area | Modules | Responsibility |
+|---|---|---|
+| Gateway | `gateway/api.py`, `scheduler.py`, `router.py`, `prediction.py` | Request API and streaming, EDF queue, replica choice, TTFT/TPOT estimates |
+| Controller | `controller/api.py`, `registry.py`, `autoscaler.py`, `placement.py`, `lifecycle.py` | Demand and events, worker discovery, scaling, checkpoint locality, start/drain/stop |
+| Worker | `worker/api.py`, `engine.py`, `telemetry.py` | Readiness and drain API, vLLM streaming, workload metrics |
+| Cache and capacity | `cache/simulated.py`, `lookup.py`, `mooncake.py`, `infrastructure/allocation.py` | Synthetic prefix index, optional Mooncake lookup/connector, local or Kubernetes worker creation |
+
+Checkpoint placement is a soft Kubernetes node preference derived from the model revision; Kubernetes still assigns whole GPUs. The top-level `prediction.py`, `allocation.py`, and `mooncake_bridge.py` preserve existing import paths.
+
 ## API
 
 ```bash
@@ -68,4 +81,4 @@ For explicit synthetic testing, run the development environment's Python with `s
 
 Additional models have independent revisions, context limits, profiles, calibration, concurrency, and replica bounds in the catalog. `ROUTING_POLICY=round-robin` enables a comparison baseline; meaningful routing comparisons need multiple replicas. See [Kubernetes deployment](docs/kubernetes.md). This demo has one gateway/controller, in-memory history, and no authentication or production HA.
 
-Validated on this RTX 3050: **25 tests passed**, real Qwen streaming and cancellation passed, Streamlit was exercised against the live GPU backend, and local prefix reuse was confirmed by engine-reported cached tokens. The local calibration now contains measured cold-prefill timings. See [validation results and limitations](docs/validation-local.md) and [raw benchmark observations](docs/benchmark-local.json). This validation does not establish distributed Mooncake reuse or a live Kubernetes deployment.
+Validated on this RTX 3050: real Qwen streaming and cancellation passed, Streamlit was exercised against the live GPU backend, and local prefix reuse was confirmed by engine-reported cached tokens. The local calibration now contains measured cold-prefill timings. See [validation results and limitations](docs/validation-local.md) and [raw benchmark observations](docs/benchmark-local.json). This validation does not establish distributed Mooncake reuse or a live Kubernetes deployment.

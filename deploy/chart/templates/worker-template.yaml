@@ -23,9 +23,6 @@ data:
           "volumeMounts": [{"name": "models", "mountPath": "/models"}, {"name": "hf-cache", "mountPath": "/hf-cache"}]
         }],
         {{- end }}
-        "affinity": {"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
-          {"weight": 70, "preference": {"matchExpressions": [{"key": {{ .Values.gpu.checkpointLabel | toJson }}, "operator": "In", "values": ["${MODEL_REVISION}"]}]}}
-        ]}},
         "containers": [
           {
             "name": "worker", "image": {{ default .Values.image .Values.workerImage | toJson }},

@@ -6,29 +6,18 @@ import time
 import uuid
 from collections import Counter, OrderedDict, deque
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, field
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 
-from .cache import SimulatedCache, token_ids
-from .prediction import Predictor, choose
-from .schemas import InferenceRequest
-from .settings import catalog, model_path
-from .worker import sse
-
-
-@dataclass(order=True)
-class Job:
-    deadline: float
-    sequence: int
-    id: str = field(compare=False)
-    body: InferenceRequest = field(compare=False)
-    tokens: list = field(compare=False)
-    arrival: float = field(compare=False)
-    assigned: asyncio.Future = field(compare=False)
-    cancelled: bool = field(default=False, compare=False)
+from ..cache import SimulatedCache, token_ids
+from .prediction import Predictor
+from .router import Router
+from .scheduler import EDFScheduler, Job
+from ..schemas import InferenceRequest
+from ..settings import catalog, model_path
+from ..events import sse
 
 
 class Gateway:
@@ -62,7 +51,8 @@ class Gateway:
         self.arrivals = deque(maxlen=10000)
         self.counts = Counter()
         self.registry_error = None
-        self.rr = 0
+        self.router = Router(self)
+        self.scheduler = EDFScheduler(self)
 
     def record(self, record):
         self.requests[record["id"]] = record
@@ -89,54 +79,7 @@ class Gateway:
             await asyncio.sleep(1)
 
     async def dispatch(self):
-        while True:
-            held = []
-            while self.queue:
-                job = heapq.heappop(self.queue)
-                if job.cancelled or job.assigned.cancelled():
-                    continue
-                model = self.models[job.body.model]
-                replicas = [r for r in self.registry["replicas"] if r["state"] == "ready" and
-                            r["model"] == model["id"] and r["revision"] == model["revision"] and
-                            time.time() - r["heartbeat"] < 15 and
-                            self.reservations[r["id"]] < model["safe_concurrency"]]
-                if not replicas:
-                    held.append(job)
-                    continue
-                elapsed = (time.monotonic() - job.arrival) * 1000
-                namespace = model["id"] + ":" + model["revision"]
-                predictions = []
-                caches = {}
-                if self.mode == "gpu":
-                    async def lookup(r):
-                        try:
-                            response = await self.client.post(r["endpoint"] + "/cache/lookup", json={"token_ids": job.tokens}, timeout=.6)
-                            response.raise_for_status()
-                            caches[r["id"]] = response.json()
-                        except (httpx.HTTPError, ValueError):
-                            caches[r["id"]] = {"cached_tokens": 0, "location": "unknown", "lookup_ms": 0}
-                    await asyncio.gather(*(lookup(r) for r in replicas))
-                    if job.cancelled or job.assigned.done():
-                        continue
-                for r in replicas:
-                    cache = self.cache.lookup(namespace, job.tokens, r["id"]) if self.mode == "simulation" else caches[r["id"]]
-                    accounted = elapsed if self.mode == "simulation" else max(0, (time.monotonic()-job.arrival)*1000-cache["lookup_ms"])
-                    predictions.append(self.predictors[model["id"]].estimate(r, model, len(job.tokens), cache, accounted,
-                                                                            job.body.slo, self.reservations[r["id"]]))
-                if os.getenv("ROUTING_POLICY", "slo") == "round-robin":
-                    selected = predictions[self.rr % len(predictions)]
-                    self.rr += 1
-                    reason = "Round-robin baseline"
-                else:
-                    selected = choose(predictions)
-                    reason = "Lowest TTFT meeting both SLOs" if selected["meets_slo"] else "Best effort: no candidate meets both targets"
-                replica = next(r for r in replicas if r["id"] == selected["replica_id"])
-                self.reservations[replica["id"]] += 1
-                self.live[job.id].update(status="executing", candidates=predictions, selected=selected, reason=reason)
-                job.assigned.set_result((replica, selected))
-            for job in held:
-                heapq.heappush(self.queue, job)
-            await asyncio.sleep(.01)
+        await self.scheduler.run()
 
 
 @asynccontextmanager

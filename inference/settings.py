@@ -21,7 +21,13 @@ def configure_caches():
 
 def catalog():
     path = os.getenv("MODEL_CATALOG", "config/models.json")
-    models = {m["id"]: m for m in json.loads(Path(path).read_text())["models"]}
+    entries = json.loads(Path(path).read_text())["models"]
+    for model in entries:
+        minimum, maximum = model.get("min_replicas"), model.get("max_replicas")
+        if (type(minimum) is not int or type(maximum) is not int or
+                minimum < 0 or maximum < minimum):
+            raise ValueError(f"Model {model.get('id', '<unknown>')} in {path} needs valid min_replicas and max_replicas (0 <= min <= max)")
+    models = {m["id"]: m for m in entries}
     # Optional deployment-wide hardware profile override.
     # Real multi-model deployments should set each model's own profile in the catalog.
     for model in models.values():

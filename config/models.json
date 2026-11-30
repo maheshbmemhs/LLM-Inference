@@ -6,7 +6,7 @@
       "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
       "dtype": "float16",
       "context_limit": 2048,
-      "max_output_tokens": 512,
+      "max_output_tokens": 2000,
       "min_replicas": 1,
       "max_replicas": 1,
       "safe_concurrency": 1,
