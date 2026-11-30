@@ -29,12 +29,15 @@ class Predictor:
         if c["source"] == "measured" and (c["profile"] != replica["profile"] or c.get("model_revision") != model["revision"]):
             raise ValueError("Measured calibration does not match the replica profile/model revision")
         active = max(replica["active"], reserved)
+        # Queued requests finish waiting before prefill. At most the other
+        # available sequence slots can still be busy when this prefill starts.
+        prefill_concurrency = min(active, max(0, model["safe_concurrency"] - 1))
         cached = min(cache.get("cached_tokens", 0), max(0, tokens - 1))
         remote = cache.get("location") == "remote"
         transfer = (c["transfer_startup_ms"] + cached * model["kv_bytes_per_token"] /
                     c["bandwidth_bytes_per_ms"]) if remote and cached else 0
-        warm = self.prefill(tokens, cached, active)
-        cold = self.prefill(tokens, 0, active)
+        warm = self.prefill(tokens, cached, prefill_concurrency)
+        cold = self.prefill(tokens, 0, prefill_concurrency)
         reuse = cached > 0 and warm + transfer < cold
         parts = {"queue": max(replica.get("queue_ms", 0), max(0, active - model["safe_concurrency"] + 1) * c["decode_ms"]),
                  "lookup": cache.get("lookup_ms", c["lookup_ms"]),

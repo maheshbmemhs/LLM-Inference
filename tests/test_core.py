@@ -82,3 +82,23 @@ def test_scale_down_with_fresh_telemetry():
 def test_exact_calibration_point():
     predictor = Predictor(model()["calibration"])
     assert predictor.prefill(1024,768,0) == 60
+
+
+def test_single_sequence_wait_does_not_double_count_prefill_contention():
+    single = {**model(), "safe_concurrency": 1}
+    predictor = Predictor(single["calibration"])
+    replica = {"id": "r", "node": "n", "profile": "1g.10gb", "active": 1, "queue_ms": 0}
+    estimate = predictor.estimate(replica, single, 512, {"cached_tokens": 0, "location": "miss"}, 0,
+                                  SimpleNamespace(ttft_ms=1000, tpot_ms=100))
+    assert estimate["parts_ms"]["queue"] > 0
+    assert estimate["parts_ms"]["prefill"] == predictor.prefill(512, 0, 0)
+
+
+def test_multi_sequence_prefill_uses_remaining_overlap():
+    multi = {**model(), "safe_concurrency": 2}
+    predictor = Predictor(multi["calibration"])
+    replica = {"id": "r", "node": "n", "profile": "1g.10gb", "active": 2, "queue_ms": 0}
+    estimate = predictor.estimate(replica, multi, 512, {"cached_tokens": 0, "location": "miss"}, 0,
+                                  SimpleNamespace(ttft_ms=1000, tpot_ms=100))
+    assert estimate["parts_ms"]["queue"] > 0
+    assert estimate["parts_ms"]["prefill"] == predictor.prefill(512, 0, 1)
