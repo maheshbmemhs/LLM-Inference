@@ -1,0 +1,100 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: inference-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: inference-controller
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: inference-controller
+subjects:
+  - kind: ServiceAccount
+    name: inference-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: inference-controller
+{{- range $component, $port := dict "gateway" 8000 "controller" 8200 "ui" 8501 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference-{{ $component }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: "inference-{{ $component }}"}
+  template:
+    metadata:
+      labels: {app: "inference-{{ $component }}"}
+    spec:
+      {{- if eq $component "controller" }}
+      serviceAccountName: inference-controller
+      {{- else }}
+      automountServiceAccountToken: false
+      {{- end }}
+      containers:
+        - name: {{ $component }}
+          image: {{ if and (eq $component "gateway") $.Values.gatewayImage }}{{ $.Values.gatewayImage }}{{ else }}{{ $.Values.image }}{{ end }}
+          imagePullPolicy: {{ $.Values.imagePullPolicy }}
+          {{- if eq $component "ui" }}
+          command: [python, -m, streamlit, run, ui/app.py, --server.address, "0.0.0.0", --server.port, "8501", --server.headless, "true", --browser.gatherUsageStats, "false"]
+          {{- else }}
+          command: [python, -m, uvicorn, "inference.{{ $component }}:app", --host, "0.0.0.0", --port, {{ $port | quote }}]
+          {{- end }}
+          ports:
+            - {containerPort: {{ $port }}, name: http}
+          env:
+            - {name: MODEL_CATALOG, value: {{ if eq $.Values.mode "simulation" }}config/models-simulation.json{{ else }}config/models.json{{ end }}}
+            - {name: INFERENCE_MODE, value: {{ $.Values.mode | quote }}}
+            - {name: CONTROLLER_URL, value: "http://inference-controller:8200"}
+            - {name: GATEWAY_URL, value: "http://inference-gateway:8000"}
+            - {name: ALLOCATION_BACKEND, value: kubernetes}
+            - {name: WORKER_POD_TEMPLATE, value: /config/worker-pod.json}
+            - {name: MODELS_DIR, value: /models}
+            - {name: HF_HOME, value: /hf-cache}
+            - {name: GPU_PROFILE_OVERRIDE, value: {{ $.Values.gpu.profile | quote }}}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef: {fieldPath: metadata.namespace}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          readinessProbe:
+            httpGet:
+              path: {{ if eq $component "ui" }}/_stcore/health{{ else }}/health{{ end }}
+              port: http
+          volumeMounts:
+            - {name: worker-template, mountPath: /config, readOnly: true}
+            {{- if and (eq $component "gateway") (eq $.Values.mode "gpu") }}
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: hf-cache, mountPath: /hf-cache}
+            {{- end }}
+      volumes:
+        - name: worker-template
+          configMap: {name: inference-worker-template}
+        {{- if and (eq $component "gateway") (eq $.Values.mode "gpu") }}
+        - name: models
+          hostPath: {path: {{ $.Values.storage.modelsPath | quote }}, type: Directory}
+        - name: hf-cache
+          hostPath: {path: {{ $.Values.storage.cachePath | quote }}, type: Directory}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference-{{ $component }}
+spec:
+  selector: {app: "inference-{{ $component }}"}
+  ports:
+    - {port: {{ $port }}, targetPort: http, name: http}
+{{- end }}

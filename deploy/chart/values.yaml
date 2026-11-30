@@ -1,0 +1,25 @@
+mode: simulation
+image: inference-observatory:0.1.0
+imagePullPolicy: IfNotPresent
+gatewayImage: ""
+workerImage: ""
+ingress:
+  enabled: true
+  className: nginx
+  host: inference.local
+schedulerName: default-scheduler
+mooncake:
+  enabled: false
+storage:
+  modelsPath: /media/mahesh/New Volume/models
+  cachePath: /media/mahesh/New Volume/huggingface-cache
+gpu:
+  vllmImage: inference-vllm:0.1.0
+  profile: rtx-3050-6gb
+  checkpointLabel: inference.local/qwen-checkpoint
+  mooncakeMaster: mooncake:50051
+  mooncakeMetadata: P2PHANDSHAKE
+monitoring:
+  enabled: true
+  prometheusImage: prom/prometheus:v3.3.0
+  grafanaImage: grafana/grafana:11.6.1

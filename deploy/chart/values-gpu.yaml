@@ -1,0 +1,4 @@
+mode: gpu
+gatewayImage: inference-gateway-gpu:0.1.0
+mooncake:
+  enabled: false

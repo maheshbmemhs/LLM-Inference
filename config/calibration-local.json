@@ -1,0 +1,37 @@
+{
+  "source": "measured",
+  "profile": "rtx-3050-6gb",
+  "model_revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+  "scope": "isolated cold-cache, one active request, whole GPU; no distributed-transfer calibration",
+  "lookup_ms": 0,
+  "overhead_ms": 3.967205998378631,
+  "bandwidth_bytes_per_ms": 1,
+  "transfer_startup_ms": 0,
+  "decode_ms": 42.01512875806657,
+  "samples": [
+    {
+      "prompt_tokens": 128,
+      "cached_tokens": 0,
+      "concurrency": 0,
+      "prefill_ms": 128.59012599983544
+    },
+    {
+      "prompt_tokens": 512,
+      "cached_tokens": 0,
+      "concurrency": 0,
+      "prefill_ms": 497.65569500050333
+    },
+    {
+      "prompt_tokens": 1024,
+      "cached_tokens": 0,
+      "concurrency": 0,
+      "prefill_ms": 1010.5516549992899
+    },
+    {
+      "prompt_tokens": 1536,
+      "cached_tokens": 0,
+      "concurrency": 0,
+      "prefill_ms": 1538.735750998967
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "models": [
+    {
+      "id": "Qwen2.5-1.5B-Instruct",
+      "repository": "Qwen/Qwen2.5-1.5B-Instruct",
+      "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+      "dtype": "float16",
+      "context_limit": 2048,
+      "max_output_tokens": 512,
+      "min_replicas": 1,
+      "max_replicas": 1,
+      "safe_concurrency": 1,
+      "profiles": [
+        "rtx-3050-6gb"
+      ],
+      "kv_bytes_per_token": 28672,
+      "calibration": "config/calibration-local.json"
+    }
+  ]
+}

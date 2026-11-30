@@ -1,0 +1,49 @@
+{{- if and (eq .Values.mode "gpu") .Values.mooncake.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inference-mooncake
+data:
+  config.json: |
+    {
+      "mode": "embedded",
+      "metadata_server": {{ .Values.gpu.mooncakeMetadata | toJson }},
+      "master_server_address": {{ .Values.gpu.mooncakeMaster | toJson }},
+      "global_segment_size": 1073741824,
+      "local_buffer_size": 268435456,
+      "protocol": "tcp",
+      "device_name": ""
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mooncake
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: mooncake}
+  template:
+    metadata:
+      labels: {app: mooncake}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: master
+          image: {{ .Values.gpu.vllmImage }}
+          command: [mooncake_master, --port, "50051"]
+          ports: [{name: rpc, containerPort: 50051}]
+          readinessProbe:
+            tcpSocket: {port: rpc}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mooncake
+spec:
+  selector: {app: mooncake}
+  ports: [{name: rpc, port: 50051, targetPort: rpc}]
+{{- end }}

@@ -1,0 +1,20 @@
+{
+  "models": [
+    {
+      "id": "Qwen2.5-1.5B-Instruct",
+      "repository": "Qwen/Qwen2.5-1.5B-Instruct",
+      "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+      "dtype": "float16",
+      "context_limit": 4096,
+      "max_output_tokens": 1024,
+      "min_replicas": 1,
+      "max_replicas": 4,
+      "safe_concurrency": 2,
+      "profiles": [
+        "simulated-gpu"
+      ],
+      "kv_bytes_per_token": 28672,
+      "calibration": "config/calibration.json"
+    }
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "source": "simulation",
+  "profile": "simulated-gpu",
+  "lookup_ms": 2,
+  "overhead_ms": 8,
+  "bandwidth_bytes_per_ms": 100000,
+  "transfer_startup_ms": 2,
+  "decode_ms": 22,
+  "samples": [
+    {
+      "prompt_tokens": 128,
+      "cached_tokens": 0,
+      "concurrency": 0,
+      "prefill_ms": 25
+    },
+    {
+      "prompt_tokens": 512,
+      "cached_tokens": 0,
+      "concurrency": 0,
+      "prefill_ms": 90
+    },
+    {
+      "prompt_tokens": 1024,
+      "cached_tokens": 0,
+      "concurrency": 0,
+      "prefill_ms": 180
+    },
+    {
+      "prompt_tokens": 4096,
+      "cached_tokens": 0,
+      "concurrency": 0,
+      "prefill_ms": 800
+    },
+    {
+      "prompt_tokens": 512,
+      "cached_tokens": 256,
+      "concurrency": 0,
+      "prefill_ms": 52
+    },
+    {
+      "prompt_tokens": 1024,
+      "cached_tokens": 768,
+      "concurrency": 0,
+      "prefill_ms": 60
+    },
+    {
+      "prompt_tokens": 4096,
+      "cached_tokens": 3072,
+      "concurrency": 0,
+      "prefill_ms": 260
+    },
+    {
+      "prompt_tokens": 512,
+      "cached_tokens": 0,
+      "concurrency": 2,
+      "prefill_ms": 150
+    },
+    {
+      "prompt_tokens": 1024,
+      "cached_tokens": 768,
+      "concurrency": 2,
+      "prefill_ms": 110
+    },
+    {
+      "prompt_tokens": 4096,
+      "cached_tokens": 0,
+      "concurrency": 2,
+      "prefill_ms": 1300
+    }
+  ]
+}

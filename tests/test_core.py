@@ -1,0 +1,84 @@
+import heapq
+import time
+from types import SimpleNamespace
+
+from inference.cache import SimulatedCache, token_ids
+from inference.controller import ScalingPolicy
+from inference.prediction import Predictor, choose
+from inference.settings import catalog
+
+
+def model():
+    return next(iter(catalog().values()))
+
+
+def test_edf_order_is_deadline_not_arrival():
+    from inference.gateway import Job
+    jobs = [Job(50, 1, "first", None, [], 0, None), Job(20, 2, "urgent", None, [], 0, None)]
+    heapq.heapify(jobs)
+    assert heapq.heappop(jobs).id == "urgent"
+
+
+def test_cache_namespace_prefix_and_eviction():
+    cache = SimulatedCache(limit=1)
+    tokens = token_ids("a " * 64)
+    cache.put("model-a@rev1", tokens, "r1")
+    assert cache.lookup("model-a@rev1", tokens, "r2")["location"] == "remote"
+    assert cache.lookup("model-b@rev1", tokens, "r2")["cached_tokens"] == 0
+    assert cache.lookup("model-a@rev2", tokens, "r2")["cached_tokens"] == 0
+    cache.put("model-b@rev1", tokens, "r2")
+    assert cache.lookup("model-a@rev1", tokens, "r1")["cached_tokens"] == 0
+
+
+def test_expired_cache_recomputes():
+    cache = SimulatedCache(ttl=-1)
+    cache.put("m", [1]*64, "r")
+    assert cache.lookup("m", [1]*64, "r")["cached_tokens"] == 0
+
+
+def test_predictor_prefers_recompute_when_transfer_expensive():
+    predictor = Predictor(model()["calibration"])
+    predictor.table["bandwidth_bytes_per_ms"] = 1
+    replica = {"id": "r", "node": "n", "profile": "1g.10gb", "active": 0}
+    estimate = predictor.estimate(replica, model(), 1024, {"cached_tokens":768,"location":"remote"}, 15,
+                                  SimpleNamespace(ttft_ms=500,tpot_ms=50))
+    assert estimate["cached_tokens"] == 0
+    assert estimate["parts_ms"]["transfer"] == 0
+    assert estimate["ttft_ms"] == sum(estimate["parts_ms"].values()) + 15
+
+
+def test_choose_both_slos_and_best_effort():
+    a = {"replica_id":"a","meets_slo":False,"ttft_ms":10,"violation":2}
+    b = {"replica_id":"b","meets_slo":True,"ttft_ms":20,"violation":.5}
+    assert choose([a,b]) == b
+    b["meets_slo"] = False
+    b["violation"] = 3
+    assert choose([a,b]) == a
+
+
+def test_scale_pressure_pending_and_stale():
+    policy, m = ScalingPolicy(), model()
+    now = time.time()
+    replicas = [{"state":"ready","heartbeat":now}]
+    demand = {"timestamp":now,"pressure":True,"outstanding":10}
+    assert [policy.decide(m,replicas,demand,now) for _ in range(3)] == [0,0,1]
+    replicas += [{"state":"pending","heartbeat":0}]*3
+    assert all(policy.decide(m,replicas,demand,now)==0 for _ in range(5))
+    replicas = [{"state":"ready","heartbeat":now}]*2
+    assert policy.decide(m,replicas,{"timestamp":now,"outstanding":0},now)==0
+    # Stale telemetry prevents scale-down even after idle window.
+    assert policy.decide(m,replicas,{"timestamp":now+121,"outstanding":0},now+121)==0
+
+
+def test_scale_down_with_fresh_telemetry():
+    policy, m = ScalingPolicy(), model()
+    replicas = [{"state":"ready","heartbeat":1000}]*2
+    assert policy.decide(m,replicas,{"timestamp":1000,"outstanding":0},1000)==0
+    for r in replicas:
+        r["heartbeat"] = 1121
+    assert policy.decide(m,replicas,{"timestamp":1121,"outstanding":0},1121)==-1
+
+
+def test_exact_calibration_point():
+    predictor = Predictor(model()["calibration"])
+    assert predictor.prefill(1024,768,0) == 60

@@ -1,0 +1,12 @@
+# Experimental: build vllm-pinned:6d779a4 using scripts/build_mooncake.sh on external Docker storage.
+FROM vllm-pinned:6d779a4
+WORKDIR /app
+ENV HF_HOME=/hf-cache MODELS_DIR=/models HF_HUB_OFFLINE=1 PYTHONHASHSEED=0 \
+    VLLM_BUILD_COMMIT=6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5 \
+    VLLM_IMAGE_TAG=inference-vllm:6d779a4 PIP_NO_CACHE_DIR=1
+RUN pip install --no-cache-dir mooncake-transfer-engine==0.3.14
+COPY inference ./inference
+COPY config ./config
+ENV PYTHONPATH=/app
+ENTRYPOINT []
+CMD ["python", "-m", "inference.vllm_entrypoint"]

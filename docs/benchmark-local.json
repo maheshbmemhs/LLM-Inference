@@ -1,0 +1,53 @@
+{
+  "calibration": "config/calibration-local.json",
+  "measurements": [
+    {
+      "prompt_tokens": 128,
+      "prefill_ms": 128.59012599983544,
+      "ttft_ms": 132.22498600043764,
+      "tpot_ms": 41.70576248385083
+    },
+    {
+      "prompt_tokens": 128,
+      "prefill_ms": 128.5606450001069,
+      "ttft_ms": 132.07203699857928,
+      "tpot_ms": 41.885289709699144
+    },
+    {
+      "prompt_tokens": 512,
+      "prefill_ms": 497.3889290013176,
+      "ttft_ms": 501.4776049993088,
+      "tpot_ms": 41.879882290349116
+    },
+    {
+      "prompt_tokens": 512,
+      "prefill_ms": 497.65569500050333,
+      "ttft_ms": 502.08573899908515,
+      "tpot_ms": 41.92085561290667
+    },
+    {
+      "prompt_tokens": 1024,
+      "prefill_ms": 1009.813218999625,
+      "ttft_ms": 1012.7671300015209,
+      "tpot_ms": 42.10940190322646
+    },
+    {
+      "prompt_tokens": 1024,
+      "prefill_ms": 1010.5516549992899,
+      "ttft_ms": 1016.3570929998968,
+      "tpot_ms": 42.226573096829064
+    },
+    {
+      "prompt_tokens": 1536,
+      "prefill_ms": 1538.735750998967,
+      "ttft_ms": 1543.503036000402,
+      "tpot_ms": 43.06176680643881
+    },
+    {
+      "prompt_tokens": 1536,
+      "prefill_ms": 1538.2971590006491,
+      "ttft_ms": 1542.1428949994151,
+      "tpot_ms": 43.019221483900175
+    }
+  ]
+}

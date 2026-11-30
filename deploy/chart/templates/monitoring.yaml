@@ -1,0 +1,71 @@
+{{- if .Values.monitoring.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inference-prometheus
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 5s
+    scrape_configs:
+      - job_name: gateway
+        static_configs:
+          - targets: [inference-gateway:8000]
+      - job_name: controller
+        static_configs:
+          - targets: [inference-controller:8200]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inference-grafana
+data:
+  datasource.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: Prometheus
+        type: prometheus
+        access: proxy
+        url: http://inference-prometheus:9090
+        isDefault: true
+{{- range $name, $port := dict "prometheus" 9090 "grafana" 3000 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference-{{ $name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: "inference-{{ $name }}"}
+  template:
+    metadata:
+      labels: {app: "inference-{{ $name }}"}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: {{ $name }}
+          image: {{ if eq $name "prometheus" }}{{ $.Values.monitoring.prometheusImage }}{{ else }}{{ $.Values.monitoring.grafanaImage }}{{ end }}
+          {{- if eq $name "prometheus" }}
+          args: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=6h", "--storage.tsdb.retention.size=128MB"]
+          {{- end }}
+          ports: [{containerPort: {{ $port }}, name: http}]
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - name: config
+              mountPath: {{ if eq $name "prometheus" }}/etc/prometheus{{ else }}/etc/grafana/provisioning/datasources{{ end }}
+      volumes:
+        - name: config
+          configMap: {name: "inference-{{ $name }}"}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference-{{ $name }}
+spec:
+  selector: {app: "inference-{{ $name }}"}
+  ports: [{port: {{ $port }}, targetPort: http}]
+{{- end }}
+{{- end }}

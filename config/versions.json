@@ -1,0 +1,14 @@
+{
+  "python_gpu": "3.12",
+  "python_container": "3.11.12",
+  "streamlit": "1.45.1",
+  "kind_node": "v1.32.2",
+  "helm_validation": "3.17.3",
+  "vllm": "0.10.2",
+  "transformers": "4.55.2",
+  "huggingface_hub": "0.34.4",
+  "gpu_allocation": "whole GPU; no DAS or MIG",
+  "optional_mooncake_vllm_commit": "6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5",
+  "optional_mooncake_transfer_engine": "0.3.14",
+  "optional_mooncake_validation": "not hardware-validated; separate source build required"
+}

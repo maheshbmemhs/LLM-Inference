@@ -1,0 +1,8 @@
+FROM vllm/vllm-openai:v0.10.2
+WORKDIR /app
+ENV HF_HOME=/hf-cache MODELS_DIR=/models HF_HUB_OFFLINE=1 PYTHONHASHSEED=0 MOONCAKE_ENABLED=0
+COPY inference ./inference
+COPY config ./config
+ENV PYTHONPATH=/app
+ENTRYPOINT []
+CMD ["python", "-m", "inference.vllm_entrypoint"]
