@@ -58,7 +58,9 @@ def render_trace(trace):
     b.metric("Observed TTFT", milliseconds(trace.get("actual_ttft_ms")))
     a.metric("Predicted TPOT", milliseconds(selected["tpot_ms"]))
     b.metric("Observed TPOT", milliseconds(trace.get("actual_tpot_ms")))
-    st.caption("Remaining TTFT components; total prediction also includes elapsed gateway time.")
+    # st.caption("Remaining TTFT components; total prediction also includes elapsed gateway time.")
+    st.caption("Predicted TTFT breakdown")
+ 
     st.bar_chart(pd.DataFrame({"Milliseconds": selected["parts_ms"]}), color="#299b89", horizontal=True)
     st.caption(f"Reusable prefix estimate: {selected['cached_tokens']} tokens · {selected['cache_location']} · Calibration: {selected['calibration_source']}")
     if selected.get("cache_decision") == "recompute":
@@ -104,8 +106,8 @@ with st.sidebar:
     # st.caption("Qwen · vLLM · whole-GPU serving")
 
 st.markdown('<div class="eyebrow">INFERENCE CONTROL ROOM</div>', unsafe_allow_html=True)
-st.title("Prompt. Route. Observe." if page == "Playground" else "Your serving fleet, in focus.")
-st.markdown('<p class="subtitle">Set latency targets. Inspect replica selection. Follow capacity changes.</p>', unsafe_allow_html=True)
+st.title("Prompt. Route. Observe." if page == "Playground" else "Dashboard")
+# st.markdown('<p class="subtitle">Set latency targets. Inspect replica selection. Follow capacity changes.</p>', unsafe_allow_html=True)
 
 try:
     catalog = models()
@@ -228,7 +230,7 @@ else:
                 st.caption("Complete a request to see latency measurements.")
         with b, st.container(border=True):
             st.subheader("Reusable prefix")
-            st.caption("Estimated tokens; synthetic in simulation mode")
+            st.caption("Estimated tokens")
             if completed:
                 st.bar_chart(pd.DataFrame({"Tokens": [r["selected"]["cached_tokens"] for r in completed]}), color="#2eab95")
             else:

@@ -1,0 +1,9 @@
+ID,NFR,Description,Target,Remarks,Necessary
+NFR1,Availability,The inference service should be accessible to all clients. as much as possible,≥ 99.9% of probe requests succeed over a 1-hour run in which one worker is killed (1 probe per second),How to benchmark? Inject faults,low
+NFR2,Latency,Clients should receive generated responses with minimal delay.,P99 TTFT ≤ 2 s and P99 TPOT ≤ 100 ms at the tested load; ≥ 90% of requests meet both,,high
+NFR3,Scalability,The system should support increasing numbers of concurrent requests.,Scaling efficiency ≥ 0.8 at 8 workers: goodput(8) ≥ 6.4 × goodput(1),,high
+NFR4,Throughput,The system should process many inference requests efficiently. (Performance),Goodput per GPU ≥ 90% of a single plain vLLM instance on the same GPU and model,,high
+NFR5,Fault Tolerance,The system should continue operating despite individual GPU worker failures.,Failure detected within 10 s; capacity back within one replica's cold-start time + 30 s; no failures among requests that arrive after detection,chaos monkey,high
+NFR6,Reliability,Accepted inference requests should complete successfully under normal operating conditions.,≥ 99.9% of requests succeed at loads up to the goodput rate,,low
+NFR7,Resource Efficiency,GPU resources should be utilized efficiently.,"Tokens/s per GPU ≥ 90% of a single plain vLLM instance; GPU utilisation is reported, with no target",,medium
+NFR8,User experience,stream(better) or batch responses,Responses are streamed; P99 TPOT ≤ 100 ms (same as Latency),,medium
