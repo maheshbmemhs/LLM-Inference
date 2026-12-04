@@ -55,15 +55,38 @@ curl -N http://127.0.0.1:8000/v1/infer \
 ```
 
 - `GET /v1/models`: catalog, limits, and serving mode.
-- `POST /v1/infer`: SSE metadata, token, completion, cancellation, and error events. Queue saturation returns 429; no available worker within 30 seconds returns 503.
-- `GET /v1/dashboard`: metrics, replicas, recent requests/events.
-- `GET /v1/requests/{id}`: routing trace and observed results.
-- `POST /v1/requests/{id}/cancel`: cancellation, including queued requests when a UUID `X-Request-ID` was supplied.
+- `POST /v1/infer`: SSE metadata, token, completion, cancellation, and error events. It accepts anonymous requests or a user Bearer key. Queue saturation returns 429; no available worker within 30 seconds returns 503.
+- `GET /v1/dashboard`: metrics, replicas, recent authenticated requests, and events.
+- `GET /v1/requests/{id}`: durable request status and result; requires a user Bearer key and returns only that user's records.
+- `POST /v1/requests/{id}/cancel`: cancellation, including queued requests when a URL-safe `X-Request-ID` was supplied.
 - `/metrics`: Prometheus metrics on gateway, controller, and workers.
+
+### Local API authentication and SQLite
+
+The gateway keeps authenticated users, hashed API keys, and owned inference requests in a local SQLite database. By default the database is `data/inference.db` and persists across gateway restarts. Configure a different path with `INFERENCE_DB_PATH`; configure the local admin credential with `GATEWAY_ADMIN_API_KEY`. The admin key must be supplied by the deployment and is never returned by the API.
+
+Install the project dependencies, then run migrations before starting the gateway (from the repository root):
+
+```bash
+pip install .
+export INFERENCE_DB_PATH="$PWD/data/inference.db"
+export GATEWAY_ADMIN_API_KEY="replace-with-a-local-secret"
+alembic upgrade head
+```
+
+`POST /v1/org/users` and `DELETE /v1/org/users/{user_id}` require `Authorization: Bearer $GATEWAY_ADMIN_API_KEY`. A new user's generated API key is returned only by the creation response; pass it as `Authorization: Bearer <api_key>` for authenticated inference and request retrieval. Requests without an Authorization header can still use `POST /v1/infer`, but their prompts and results are not persisted.
 
 TTFT is measured from gateway receipt to first streamed output. Average TPOT uses engine completion-token counts; one-token TPOT is undefined. SSE chunks can contain multiple tokens, so `inter_chunk_ms` is chunk timing, not a claim of per-token timestamps.
 
 ## Calibration and validation
+
+For VS Code notebook support, install the optional kernel dependency into the selected Python environment, then select that same environment as the notebook kernel:
+
+```bash
+python -m pip install -e ".[notebook]"
+```
+
+This keeps Jupyter tooling out of normal application installs. If VS Code is still using a different interpreter, choose the environment you installed into from the notebook's kernel picker.
 
 ```bash
 source scripts/storage.sh
@@ -79,6 +102,6 @@ The benchmark measures engine prefill histogram deltas separately from client TT
 
 For explicit synthetic testing, run the development environment's Python with `scripts/dev.py --simulation`. This produces synthetic output and latency, clearly labeled in the UI. It uses `config/models-simulation.json`; real mode uses `config/models.json`. Never use synthetic measurements as GPU results.
 
-Additional models have independent revisions, context limits, profiles, calibration, concurrency, and replica bounds in the catalog. `ROUTING_POLICY=round-robin` enables a comparison baseline; meaningful routing comparisons need multiple replicas. See [Kubernetes deployment](docs/kubernetes.md). This demo has one gateway/controller, in-memory history, and no authentication or production HA.
+Additional models have independent revisions, context limits, profiles, calibration, concurrency, and replica bounds in the catalog. `ROUTING_POLICY=round-robin` enables a comparison baseline; meaningful routing comparisons need multiple replicas. See [Kubernetes deployment](docs/kubernetes.md). This demo has one gateway/controller and no production HA. Authenticated users, API keys, and inference request results are stored locally in SQLite; the dashboard's live scheduling summaries remain in memory.
 
 Validated on this RTX 3050: real Qwen streaming and cancellation passed, Streamlit was exercised against the live GPU backend, and local prefix reuse was confirmed by engine-reported cached tokens. The local calibration now contains measured cold-prefill timings. See [validation results and limitations](docs/validation-local.md) and [raw benchmark observations](docs/benchmark-local.json). This validation does not establish distributed Mooncake reuse or a live Kubernetes deployment.

@@ -6,10 +6,11 @@ build-backend = "setuptools.build_meta"
 name = "slo-inference"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["fastapi==0.115.12", "uvicorn==0.34.2", "httpx==0.28.1", "pydantic==2.11.7", "prometheus-client==0.21.1", "streamlit==1.45.1"]
+dependencies = ["fastapi==0.115.12", "uvicorn==0.34.2", "httpx==0.28.1", "pydantic==2.11.7", "prometheus-client==0.21.1", "streamlit==1.45.1", "SQLAlchemy==2.0.41", "aiosqlite==0.21.0", "alembic==1.16.4"]
 
 [project.optional-dependencies]
 test = ["pytest==8.3.5", "pytest-asyncio==0.26.0", "PyYAML==6.0.2"]
+notebook = ["ipykernel>=6.29,<7"]
 gpu = ["vllm==0.10.2", "transformers==4.55.2", "huggingface-hub==0.34.4"]
 
 [tool.setuptools.packages.find]

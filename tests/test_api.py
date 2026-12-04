@@ -42,25 +42,25 @@ async def test_stream_and_privacy(setup):
     assert response.status_code == 200
     assert 'event: metadata' in response.text and 'event: complete' in response.text
     snapshot = (await client.get('/v1/dashboard')).json()
-    record = snapshot['requests'][0]
-    assert record['status']=='completed'
-    assert record['actual_tpot_ms'] is not None
-    assert 'prompt' not in record and 'output' not in record
+    assert snapshot['requests'] == []
+    assert not g.requests
     assert g.reservations['r1']==0
 
 
 async def test_one_token_tpot_undefined(setup):
     g, client, body = setup
     body['max_tokens']=1
-    await client.post('/v1/infer',json=body)
-    assert next(iter(g.requests.values()))['actual_tpot_ms'] is None
+    response = await client.post('/v1/infer',json=body)
+    assert response.status_code == 200
+    assert 'event: token' in response.text
+    assert not g.requests
 
 
 async def test_validation_and_unavailable_worker(setup):
     g, client, body = setup
     assert (await client.post('/v1/infer',json={**body,'model':'missing'})).status_code==404
-    assert (await client.post('/v1/infer',json={**body,'prompt':' '})).status_code==422
-    assert (await client.post('/v1/infer',json={**body,'slo':{'ttft_ms':-1,'tpot_ms':50}})).status_code==422
+    assert (await client.post('/v1/infer',json={**body,'prompt':' '})).status_code==400
+    assert (await client.post('/v1/infer',json={**body,'slo':{'ttft_ms':-1,'tpot_ms':50}})).status_code==400
     g.registry['replicas']=[]
     g.queue_timeout=.03
     assert (await client.post('/v1/infer',json=body)).status_code==503
@@ -88,7 +88,7 @@ async def test_cancel_queued_request(setup):
     await asyncio.sleep(.03)
     assert (await client.post(f'/v1/requests/{rid}/cancel')).status_code==200
     assert (await pending).status_code==409
-    assert g.requests[rid]['status']=='cancelled'
+    assert rid not in g.requests
     assert not g.live and not g.jobs
 
 

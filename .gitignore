@@ -7,3 +7,4 @@ dist/
 .env
 *.egg-info/
 artifacts/
+data/
