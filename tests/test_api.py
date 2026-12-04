@@ -8,6 +8,17 @@ import pytest
 from inference.gateway import Gateway, app
 
 
+def configure_users(monkeypatch):
+    monkeypatch.setenv("INFERENCE_API_KEYS", json.dumps({
+        "alice": "alice-test-key",
+        "bob": "bob-test-key",
+    }))
+
+
+def auth_headers(user):
+    return {"Authorization": f"Bearer {user}-test-key"}
+
+
 def replica(model):
     return {"id":"r1","model":model["id"],"revision":model["revision"],"node":"n1","profile":"1g.10gb",
             "endpoint":"http://worker","state":"ready","active":0,"queue_ms":0,"heartbeat":time.time()}
@@ -42,10 +53,10 @@ async def test_stream_and_privacy(setup):
     assert response.status_code == 200
     assert 'event: metadata' in response.text and 'event: complete' in response.text
     snapshot = (await client.get('/v1/dashboard')).json()
-    record = snapshot['requests'][0]
-    assert record['status']=='completed'
-    assert record['actual_tpot_ms'] is not None
-    assert 'prompt' not in record and 'output' not in record
+    assert 'requests' not in snapshot
+    assert response.headers['x-request-id'] not in json.dumps(snapshot)
+    assert snapshot['metrics']['completed'] == 1
+    assert snapshot['replicas']
     assert g.reservations['r1']==0
 
 
@@ -80,22 +91,65 @@ async def test_unknown_model_replica_never_selected(setup):
     assert (await client.post('/v1/infer',json=body)).status_code==503
 
 
-async def test_cancel_queued_request(setup):
+async def test_cancel_own_queued_request(setup, monkeypatch):
     g, client, body = setup
+    configure_users(monkeypatch)
     g.registry['replicas']=[]
     rid='0123456789abcdef0123456789abcdef'
-    pending=asyncio.create_task(client.post('/v1/infer',json=body,headers={'X-Request-ID':rid}))
+    pending=asyncio.create_task(client.post('/v1/infer',json=body,headers={
+        'X-Request-ID':rid, **auth_headers('alice'),
+    }))
     await asyncio.sleep(.03)
-    assert (await client.post(f'/v1/requests/{rid}/cancel')).status_code==200
+    cancelled = await client.post(f'/v1/requests/{rid}/cancel', headers=auth_headers('alice'))
+    assert cancelled.status_code == 200
     assert (await pending).status_code==409
     assert g.requests[rid]['status']=='cancelled'
     assert not g.live and not g.jobs
 
 
-async def test_cancel_before_admission(setup):
+async def test_cross_user_and_unknown_cancellation_are_identical_404(setup, monkeypatch):
     g, client, body = setup
-    rid='1123456789abcdef0123456789abcdef'
-    await client.post(f'/v1/requests/{rid}/cancel')
-    response=await client.post('/v1/infer',json=body,headers={'X-Request-ID':rid})
-    assert response.status_code==409
-    assert not g.live
+    configure_users(monkeypatch)
+    g.registry['replicas'] = []
+    rid = '2123456789abcdef0123456789abcdef'
+    pending = asyncio.create_task(client.post('/v1/infer', json=body, headers={
+        'X-Request-ID': rid, **auth_headers('alice'),
+    }))
+    await asyncio.sleep(.03)
+
+    foreign = await client.post(f'/v1/requests/{rid}/cancel', headers=auth_headers('bob'))
+    unknown = await client.post(
+        '/v1/requests/3123456789abcdef0123456789abcdef/cancel',
+        headers=auth_headers('bob'),
+    )
+    assert foreign.status_code == unknown.status_code == 404
+    assert foreign.content == unknown.content
+    assert foreign.json() == {'error': {'code': 'not_found', 'message': 'Request not found'}}
+    assert g.requests[rid]['status'] == 'queued'
+    assert (await client.get(f'/v1/requests/{rid}', headers=auth_headers('bob'))).content == foreign.content
+    assert (await client.get(f'/v1/requests/{rid}', headers=auth_headers('alice'))).status_code == 200
+
+    assert (await client.post(f'/v1/requests/{rid}/cancel', headers=auth_headers('alice'))).status_code == 200
+    assert (await pending).status_code == 409
+
+
+async def test_anonymous_inference_cannot_be_cancelled_by_id(setup, monkeypatch):
+    g, client, body = setup
+    configure_users(monkeypatch)
+    g.registry['replicas'] = []
+    rid = '4123456789abcdef0123456789abcdef'
+    pending = asyncio.create_task(client.post('/v1/infer', json=body, headers={'X-Request-ID': rid}))
+    await asyncio.sleep(.03)
+
+    unauthenticated = await client.post(f'/v1/requests/{rid}/cancel')
+    authenticated = await client.post(f'/v1/requests/{rid}/cancel', headers=auth_headers('alice'))
+    anonymous_detail = await client.get(f'/v1/requests/{rid}', headers=auth_headers('alice'))
+    assert unauthenticated.status_code == 401
+    assert authenticated.status_code == 404
+    assert anonymous_detail.status_code == 404
+    assert 'alice-test-key' not in authenticated.text
+    assert g.requests[rid]['status'] == 'queued'
+    assert g.request_owners[rid] is None
+
+    g.registry['replicas'] = [replica(next(iter(g.models.values())))]
+    assert (await pending).status_code == 200

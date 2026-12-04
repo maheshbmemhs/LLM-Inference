@@ -1,5 +1,6 @@
 import asyncio
 import heapq
+import hmac
 import json
 import os
 import time
@@ -9,7 +10,7 @@ from contextlib import asynccontextmanager, suppress
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from ..cache import SimulatedCache, token_ids
 from .prediction import Predictor
@@ -43,10 +44,10 @@ class Gateway:
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(300, connect=2))
         self.reservations = Counter()
         self.requests = OrderedDict()
+        self.request_owners = {}
         self.live = {}
         self.jobs = {}
         self.executions = {}
-        self.cancelled_ids = OrderedDict()
         self.cache = SimulatedCache()
         self.arrivals = deque(maxlen=10000)
         self.counts = Counter()
@@ -54,10 +55,12 @@ class Gateway:
         self.router = Router(self)
         self.scheduler = EDFScheduler(self)
 
-    def record(self, record):
+    def record(self, record, owner):
         self.requests[record["id"]] = record
+        self.request_owners[record["id"]] = owner
         while len(self.requests) > 1000:
-            self.requests.popitem(last=False)
+            request_id, _ = self.requests.popitem(last=False)
+            self.request_owners.pop(request_id, None)
 
     async def refresh(self):
         while True:
@@ -98,6 +101,40 @@ async def lifespan(app):
 app = FastAPI(lifespan=lifespan)
 
 
+def request_not_found():
+    return JSONResponse(
+        status_code=404,
+        content={"error": {"code": "not_found", "message": "Request not found"}},
+    )
+
+
+def authenticated_user(request: Request, required=False):
+    authorization = request.headers.get("authorization")
+    if authorization is None:
+        if required:
+            raise HTTPException(401, "Authentication required")
+        return None
+
+    scheme, separator, api_key = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not separator or not api_key:
+        raise HTTPException(401, "Invalid API key")
+
+    try:
+        users = json.loads(os.getenv("INFERENCE_API_KEYS", "{}"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("INFERENCE_API_KEYS must be valid JSON") from exc
+    if not isinstance(users, dict) or any(
+        not isinstance(user, str) or not user or not isinstance(key, str) or not key
+        for user, key in users.items()
+    ):
+        raise RuntimeError("INFERENCE_API_KEYS must map non-empty user names to non-empty keys")
+
+    for user, configured_key in users.items():
+        if hmac.compare_digest(api_key.encode(), configured_key.encode()):
+            return user
+    raise HTTPException(401, "Invalid API key")
+
+
 @app.get("/health")
 async def health():
     return {"ok": True}
@@ -112,6 +149,7 @@ async def models(request: Request):
 @app.post("/v1/infer")
 async def infer(body: InferenceRequest, request: Request):
     g = request.app.state.gateway
+    owner = authenticated_user(request)
     arrival = time.monotonic()
     model = g.models.get(body.model)
     if not model:
@@ -132,15 +170,13 @@ async def infer(body: InferenceRequest, request: Request):
         raise HTTPException(422, "X-Request-ID must be a UUID")
     if rid in g.requests:
         raise HTTPException(409, "Duplicate request ID")
-    if rid in g.cancelled_ids:
-        raise HTTPException(409, "Request cancelled before admission")
     g.sequence += 1
     job = Job(arrival + body.slo.ttft_ms / 1000, g.sequence, rid, body, tokens, arrival, asyncio.get_running_loop().create_future())
     record = {"id": rid, "model": body.model, "arrival": time.time(), "status": "queued", "mode": g.mode,
               "slo": body.slo.model_dump(), "prompt_tokens": len(tokens), "max_tokens": body.max_tokens}
     g.live[rid] = record
     g.jobs[rid] = job
-    g.record(record)
+    g.record(record, owner)
     g.arrivals.append(time.time())
     g.counts["accepted"] += 1
     heapq.heappush(g.queue, job)
@@ -238,13 +274,13 @@ async def infer(body: InferenceRequest, request: Request):
 @app.post("/v1/requests/{rid}/cancel")
 async def cancel(rid: str, request: Request):
     g = request.app.state.gateway
+    owner = authenticated_user(request, required=True)
     try:
         rid = uuid.UUID(rid).hex
     except ValueError:
         raise HTTPException(422, "Request ID must be a UUID")
-    g.cancelled_ids[rid] = time.time()
-    while len(g.cancelled_ids) > 1000:
-        g.cancelled_ids.popitem(last=False)
+    if rid not in g.requests or g.request_owners.get(rid) != owner:
+        return request_not_found()
     job = g.jobs.get(rid)
     if job:
         job.cancelled = True
@@ -269,14 +305,16 @@ async def dashboard(request: Request):
                         "ready_replicas": sum(r["state"] == "ready" and not r["telemetry_stale"] for r in replicas),
                         "pending_replicas": sum(r["state"] == "pending" for r in replicas),
                         "slo_attainment": g.counts["slo_met"] / g.counts["completed"] if g.counts["completed"] else None},
-            "replicas": replicas, "requests": list(g.requests.values())[-100:][::-1], "events": g.registry["events"][-100:][::-1]}
+            "replicas": replicas, "events": g.registry["events"][-100:][::-1]}
 
 
 @app.get("/v1/requests/{rid}")
 async def request_detail(rid: str, request: Request):
-    record = request.app.state.gateway.requests.get(rid)
-    if record is None:
-        raise HTTPException(404, "Request not retained")
+    g = request.app.state.gateway
+    owner = authenticated_user(request, required=True)
+    record = g.requests.get(rid)
+    if record is None or g.request_owners.get(rid) != owner:
+        return request_not_found()
     return record
 
 

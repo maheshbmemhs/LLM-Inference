@@ -3,7 +3,6 @@ import json
 import os
 import queue
 import threading
-import time
 import uuid
 from datetime import datetime
 
@@ -185,16 +184,8 @@ if page == "Playground":
                 run.update(error="Stream ended before completion", status="failed")
         st.subheader("Response")
         st.caption(run["status"].upper())
-        if run["status"] in ("queued", "executing") and st.button("■ Cancel request", key="cancel"):
-            try:
-                response = httpx.post(API + f"/v1/requests/{run['id']}/cancel", timeout=3)
-                response.raise_for_status()
-                run["stop"].set()
-                run["status"] = "cancelled"
-                if run["trace"]:
-                    run["trace"]["status"] = "cancelled"
-            except httpx.HTTPError:
-                st.error("Could not confirm cancellation. Try again.")
+        if run["status"] in ("queued", "executing"):
+            st.caption("Cancellation requires authentication. The anonymous playground cannot cancel server-side requests.")
         if run["error"]:
             st.error(run["error"])
         # Plain text prevents model output becoming HTML or markdown UI controls.
@@ -215,7 +206,6 @@ else:
 
         metrics = snapshot["metrics"]
         replicas = snapshot.get("replicas", [])
-        requests = snapshot["requests"]
         events = snapshot.get("events", [])
         ready = metrics.get("ready_replicas", 0)
         pending = metrics.get("pending_replicas", 0)
@@ -243,31 +233,10 @@ else:
         cards[3].metric("Replicas", f"{ready}/{ready + pending}")
         cards[4].metric("Queue", metrics.get("queue_depth", 0))
 
-        completed = [
-            request for request in reversed(requests)
-            if request.get("status") == "completed" and isinstance(request.get("selected"), dict)
-        ][-30:]
         latency, fleet = st.columns([1.35, 1], gap="large")
         with latency, st.container(border=True):
             st.subheader("Latency at a glance")
-            st.caption("Predicted vs. observed TTFT · up to 10 latest completions")
-            if completed:
-                chart = pd.DataFrame([{
-                    "Request": request["id"][:8],
-                    "Predicted": request["selected"].get("ttft_ms"),
-                    "Observed": request.get("actual_ttft_ms"),
-                } for request in completed[-10:]])
-                st.bar_chart(
-                    chart,
-                    x="Request",
-                    y=["Predicted", "Observed"],
-                    color=["#148b7c", "#91a0b4"],
-                    horizontal=True,
-                    stack=False,
-                    height=280,
-                )
-            else:
-                st.caption("Latency comparisons will appear here after the first completed request.")
+            st.caption("Per-request latency comparisons and traces are hidden from the public dashboard.")
 
         with fleet, st.container(border=True):
             st.subheader("Serving capacity")
@@ -289,32 +258,8 @@ else:
 
         recent, activity = st.columns([1.35, 1], gap="large")
         with recent, st.container(border=True):
-            st.subheader("Recent requests")
-            st.caption(f"{metrics.get('rejected', 0)} rejected · prompt content is not retained")
-            if requests:
-                st.dataframe(
-                    pd.DataFrame([{
-                        "Request": request["id"][:12],
-                        "Model": request.get("model", "—"),
-                        "Status": request.get("status", "unknown").title(),
-                        "TTFT": milliseconds(request.get("actual_ttft_ms")),
-                        "SLO": (
-                            "Met" if request.get("slo_met") is True else
-                            "Missed" if request.get("slo_met") is False else "—"
-                        ),
-                    } for request in requests[:8]]),
-                    hide_index=True,
-                    use_container_width=True,
-                )
-                with st.expander("Inspect a request"):
-                    ids = [request["id"] for request in requests]
-                    rid = st.selectbox("Request", ids, format_func=lambda value: value[:12], key="inspect")
-                    render_trace(
-                        next(request for request in requests if request["id"] == rid),
-                        include_candidates=False,
-                    )
-            else:
-                st.caption("Requests will appear here as soon as traffic arrives.")
+            st.subheader("Request history")
+            st.caption("Request IDs and per-request details are hidden from the public dashboard.")
 
         with activity, st.container(border=True):
             st.subheader("Recent activity")

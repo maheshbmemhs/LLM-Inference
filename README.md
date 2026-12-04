@@ -25,7 +25,9 @@ The repository slash becomes `--` in the model directory. The launcher requires 
 
 ## Behavior
 
-The playground accepts prompt, model, output limit, TTFT target, and TPOT target. It streams actual generated text, supports cancellation, and displays routing predictions alongside observed latency. The dashboard polls every two seconds and shows requests, replicas, telemetry freshness, and lifecycle events. History retains up to 1,000 request summaries/events without prompt or output text.
+The playground accepts prompt, model, output limit, TTFT target, and TPOT target. It streams actual generated text and displays routing predictions alongside observed latency. It does not offer server-side cancellation because the anonymous UI has no authenticated user identity. The public dashboard polls every two seconds and shows aggregate metrics, replicas, telemetry freshness, and lifecycle events; it does not expose request IDs or individual request traces. The gateway retains up to 1,000 request summaries in memory.
+
+Authenticated request cancellation and request-detail access use bearer keys configured as a JSON object mapping user names to keys in `INFERENCE_API_KEYS`. For example, configure `{"alice":"<secret>"}` in the gateway environment using your deployment's secret management. Anonymous inference remains available, but anonymous requests cannot be cancelled by ID or read through the request-detail endpoint. Never put API keys in client logs or responses.
 
 Requests enter a bounded EDF queue ordered by `arrival + TTFT target`. Each candidate is a ready model-compatible **replica**, not a node. The router predicts remaining TTFT as queue + cache lookup + transfer + prefill + overhead, adding elapsed gateway time when checking the original target. It selects lowest TTFT among candidates satisfying both targets; otherwise it minimizes the maximum normalized violation. Serving is best effort. Dispatch reserves workload immediately.
 
@@ -56,9 +58,9 @@ curl -N http://127.0.0.1:8000/v1/infer \
 
 - `GET /v1/models`: catalog, limits, and serving mode.
 - `POST /v1/infer`: SSE metadata, token, completion, cancellation, and error events. Queue saturation returns 429; no available worker within 30 seconds returns 503.
-- `GET /v1/dashboard`: metrics, replicas, recent requests/events.
-- `GET /v1/requests/{id}`: routing trace and observed results.
-- `POST /v1/requests/{id}/cancel`: cancellation, including queued requests when a UUID `X-Request-ID` was supplied.
+- `GET /v1/dashboard`: public aggregate metrics, replicas, and operational events; no per-request details.
+- `GET /v1/requests/{id}`: authenticated owner-only routing trace and observed results; anonymous requests are not readable.
+- `POST /v1/requests/{id}/cancel`: authenticated owner-only cancellation for retained requests.
 - `/metrics`: Prometheus metrics on gateway, controller, and workers.
 
 TTFT is measured from gateway receipt to first streamed output. Average TPOT uses engine completion-token counts; one-token TPOT is undefined. SSE chunks can contain multiple tokens, so `inter_chunk_ms` is chunk timing, not a claim of per-token timestamps.
@@ -79,6 +81,6 @@ The benchmark measures engine prefill histogram deltas separately from client TT
 
 For explicit synthetic testing, run the development environment's Python with `scripts/dev.py --simulation`. This produces synthetic output and latency, clearly labeled in the UI. It uses `config/models-simulation.json`; real mode uses `config/models.json`. Never use synthetic measurements as GPU results.
 
-Additional models have independent revisions, context limits, profiles, calibration, concurrency, and replica bounds in the catalog. `ROUTING_POLICY=round-robin` enables a comparison baseline; meaningful routing comparisons need multiple replicas. See [Kubernetes deployment](docs/kubernetes.md). This demo has one gateway/controller, in-memory history, and no authentication or production HA.
+Additional models have independent revisions, context limits, profiles, calibration, concurrency, and replica bounds in the catalog. `ROUTING_POLICY=round-robin` enables a comparison baseline; meaningful routing comparisons need multiple replicas. See [Kubernetes deployment](docs/kubernetes.md). This demo has one gateway/controller, in-memory history, static environment-configured API keys, and no production-grade identity management or HA.
 
 Validated on this RTX 3050: real Qwen streaming and cancellation passed, Streamlit was exercised against the live GPU backend, and local prefix reuse was confirmed by engine-reported cached tokens. The local calibration now contains measured cold-prefill timings. See [validation results and limitations](docs/validation-local.md) and [raw benchmark observations](docs/benchmark-local.json). This validation does not establish distributed Mooncake reuse or a live Kubernetes deployment.

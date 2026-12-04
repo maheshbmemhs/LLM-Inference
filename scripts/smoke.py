@@ -1,9 +1,21 @@
 """Exercise the real local HTTP processes, not ASGI mocks."""
 import asyncio
 import json
+import os
 import uuid
 
 import httpx
+
+
+def configured_auth_headers():
+    raw_keys = os.getenv('INFERENCE_API_KEYS')
+    if not raw_keys:
+        return {}
+    users = json.loads(raw_keys)
+    if not isinstance(users, dict) or any(not isinstance(key, str) or not key for key in users.values()):
+        raise RuntimeError('INFERENCE_API_KEYS must map user names to non-empty keys')
+    api_key = next(iter(users.values()), None)
+    return {'Authorization': f'Bearer {api_key}'} if api_key else {}
 
 
 async def main():
@@ -16,26 +28,37 @@ async def main():
         response.raise_for_status()
         assert 'event: complete' in response.text
         snapshot = (await client.get('http://127.0.0.1:8000/v1/dashboard')).json()
-        assert snapshot['requests'][0]['status']=='completed'
-        rid = uuid.uuid4().hex
-        async def consume():
-            try:
-                async with client.stream('POST','http://127.0.0.1:8000/v1/infer',json={**body,'max_tokens':500},headers={'X-Request-ID':rid}) as stream:
-                    async for _ in stream.aiter_lines():
-                        pass
-            except httpx.RemoteProtocolError:
-                pass  # Cancellation intentionally ends the HTTP stream.
-        task = asyncio.create_task(consume())
-        await asyncio.sleep(.5)
-        response = await client.post(f'http://127.0.0.1:8000/v1/requests/{rid}/cancel')
-        assert response.json()['status']=='cancelled'
-        await task
-        await asyncio.sleep(.3)
-        trace = (await client.get(f'http://127.0.0.1:8000/v1/requests/{rid}')).json()
-        assert trace['status']=='cancelled'
-        telemetry = (await client.get('http://127.0.0.1:8101/telemetry')).json()
-        assert telemetry['active']==0
-        print(json.dumps({'streaming':'passed','cancellation':'passed','worker_release':'passed','streamlit_health':'passed'}))
+        assert 'requests' not in snapshot
+        assert response.headers['x-request-id'] not in json.dumps(snapshot)
+        results = {'streaming':'passed','dashboard_privacy':'passed','streamlit_health':'passed'}
+        headers = configured_auth_headers()
+        if headers:
+            rid = uuid.uuid4().hex
+            request_headers = {**headers, 'X-Request-ID': rid}
+
+            async def consume():
+                try:
+                    async with client.stream('POST','http://127.0.0.1:8000/v1/infer',
+                                             json={**body,'max_tokens':500},headers=request_headers) as stream:
+                        async for _ in stream.aiter_lines():
+                            pass
+                except httpx.RemoteProtocolError:
+                    pass  # Cancellation intentionally ends the HTTP stream.
+
+            task = asyncio.create_task(consume())
+            await asyncio.sleep(.5)
+            cancelled = await client.post(f'http://127.0.0.1:8000/v1/requests/{rid}/cancel', headers=headers)
+            assert cancelled.json()['status']=='cancelled'
+            await task
+            await asyncio.sleep(.3)
+            trace = (await client.get(f'http://127.0.0.1:8000/v1/requests/{rid}', headers=headers)).json()
+            assert trace['status']=='cancelled'
+            telemetry = (await client.get('http://127.0.0.1:8101/telemetry')).json()
+            assert telemetry['active']==0
+            results.update(cancellation='passed', worker_release='passed')
+        else:
+            results['cancellation'] = 'skipped (no API key configured)'
+        print(json.dumps(results))
 
 
 if __name__ == '__main__':

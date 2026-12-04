@@ -1,9 +1,21 @@
 """Check real gateway output, CUDA worker presence, cancellation and queued requests."""
 import asyncio
 import json
+import os
 import uuid
 
 import httpx
+
+
+def configured_auth_headers():
+    raw_keys = os.getenv('INFERENCE_API_KEYS')
+    if not raw_keys:
+        return {}
+    users = json.loads(raw_keys)
+    if not isinstance(users, dict) or any(not isinstance(key, str) or not key for key in users.values()):
+        raise RuntimeError('INFERENCE_API_KEYS must map user names to non-empty keys')
+    api_key = next(iter(users.values()), None)
+    return {'Authorization': f'Bearer {api_key}'} if api_key else {}
 
 
 async def main():
@@ -39,20 +51,28 @@ async def main():
         answers=await asyncio.gather(infer(body),infer({**body,'prompt':'Explain distributed systems in one sentence.'}))
         assert '4' in answers[0]['output']
         print(json.dumps({'mode':'gpu','concurrent_requests':answers,'replicas':len(snapshot['replicas'])},indent=2))
-        rid=uuid.uuid4().hex
-        async def long_request():
-            try:
-                async with client.stream('POST','http://127.0.0.1:8000/v1/infer',json={**body,'prompt':'Write a detailed essay on distributed systems.','max_tokens':512},headers={'X-Request-ID':rid}) as response:
-                    async for _ in response.aiter_lines(): pass
-            except httpx.RemoteProtocolError:
-                pass
-        running=asyncio.create_task(long_request())
-        await asyncio.sleep(.4)
-        (await client.post(f'http://127.0.0.1:8000/v1/requests/{rid}/cancel')).raise_for_status()
-        await running
-        await asyncio.sleep(.5)
-        assert (await client.get('http://127.0.0.1:8101/telemetry')).json()['active']==0
-        print('GPU cancellation released the worker slot.')
+        headers = configured_auth_headers()
+        if headers:
+            rid=uuid.uuid4().hex
+            async def long_request():
+                try:
+                    async with client.stream('POST','http://127.0.0.1:8000/v1/infer',
+                                             json={**body,'prompt':'Write a detailed essay on distributed systems.','max_tokens':512},
+                                             headers={**headers, 'X-Request-ID':rid}) as response:
+                        async for _ in response.aiter_lines(): pass
+                except httpx.RemoteProtocolError:
+                    pass
+            running=asyncio.create_task(long_request())
+            await asyncio.sleep(.4)
+            (await client.post(f'http://127.0.0.1:8000/v1/requests/{rid}/cancel', headers=headers)).raise_for_status()
+            await running
+            await asyncio.sleep(.5)
+            trace = (await client.get(f'http://127.0.0.1:8000/v1/requests/{rid}', headers=headers)).json()
+            assert trace['status']=='cancelled'
+            assert (await client.get('http://127.0.0.1:8101/telemetry')).json()['active']==0
+            print('Authenticated GPU cancellation released the worker slot.')
+        else:
+            print('GPU cancellation check skipped (no API key configured).')
         cache_body={**body,'prompt':'Systems coordinate with messages. '*80+' Summarize in one sentence.','max_tokens':16}
         cold=await infer(cache_body)
         warm=await infer(cache_body)
