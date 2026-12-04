@@ -18,11 +18,21 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..cache import SimulatedCache, token_ids
-from ..persistence import ApiKey, Database, InferenceRequestRecord, User, api_key_hash, timestamp, utcnow
+from ..persistence import (
+    ApiKey,
+    Conversation,
+    ConversationTurn,
+    Database,
+    InferenceRequestRecord,
+    User,
+    api_key_hash,
+    timestamp,
+    utcnow,
+)
 from .prediction import Predictor
 from .router import Router
 from .scheduler import EDFScheduler, Job
@@ -62,6 +72,8 @@ class Gateway:
         self.cache = SimulatedCache()
         self.arrivals = deque(maxlen=10000)
         self.counts = Counter()
+        self.ttft_observations = []
+        self.e2e_observations = []
         self.registry_error = None
         self.router = Router(self)
         self.scheduler = EDFScheduler(self)
@@ -99,6 +111,8 @@ class Gateway:
 @asynccontextmanager
 async def lifespan(app):
     g = app.state.gateway = Gateway()
+    await g.db.create_schema()
+    await g.db.recover_interrupted_requests()
     tasks = [asyncio.create_task(g.refresh()), asyncio.create_task(g.dispatch())]
     yield
     for task in tasks:
@@ -205,19 +219,289 @@ async def validate_supplied_api_key(request, call_next):
 
 
 @app.get("/health")
-async def health():
-    return {"ok": True}
-
+async def health(request: Request):
+    replicas = request.app.state.gateway.registry.get("replicas", [])
+    now = time.time()
+    if not replicas or any(
+        replica.get("state") != "ready"
+        or now - replica.get("heartbeat", 0) > 10
+        for replica in replicas
+    ):
+        raise_api_error(503, "unavailable", "Not all configured workers are ready")
+    return {"status": "ready"}
 
 @app.get("/v1/models")
 async def models(request: Request):
     g = request.app.state.gateway
-    return {"mode": g.mode, "models": [{k: m[k] for k in ("id", "context_limit", "max_output_tokens")} for m in g.models.values()]}
+    return {
+        "object": "list",
+        "data": [
+            {"id": model["id"], "object": "model", "owned_by": "inference"}
+            for model in g.models.values()
+        ],
+    }
+
+
+def _chat_error(status_code: int, code: str, message: str) -> NoReturn:
+    raise_api_error(status_code, code, message)
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(request: Request):
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        _chat_error(400, "invalid_request", "Malformed request body")
+    if not isinstance(body, dict):
+        _chat_error(400, "invalid_request", "Request body must be an object")
+
+    g = request.app.state.gateway
+    model_id = body.get("model")
+    model = g.models.get(model_id) if isinstance(model_id, str) else None
+    if model is None:
+        _chat_error(404, "model_not_found", "The requested model is not available")
+
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        _chat_error(400, "invalid_request", "messages must be a non-empty array")
+    parsed_messages = []
+    for message in messages:
+        if (
+            not isinstance(message, dict)
+            or not isinstance(message.get("role"), str)
+            or message["role"] not in {"system", "user", "assistant"}
+            or not isinstance(message.get("content"), str)
+            or not message["content"].strip()
+            or len(message["content"]) > 100000
+        ):
+            _chat_error(400, "invalid_request", "Each message needs a supported role and string content")
+        parsed_messages.append({"role": message["role"], "content": message["content"]})
+
+    stream = body.get("stream", False)
+    ignore_eos = body.get("ignore_eos", False)
+    max_tokens = body.get("max_tokens", min(200, model["max_output_tokens"]))
+    temperature = body.get("temperature")
+    top_p = body.get("top_p")
+    seed = body.get("seed")
+    if not isinstance(stream, bool) or not isinstance(ignore_eos, bool):
+        _chat_error(400, "invalid_request", "stream and ignore_eos must be booleans")
+    if (
+        isinstance(max_tokens, bool)
+        or not isinstance(max_tokens, int)
+        or not 1 <= max_tokens <= min(model["max_output_tokens"], 32768)
+    ):
+        _chat_error(400, "invalid_request", "max_tokens is outside the supported range")
+    if temperature is not None and (
+        isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not 0 <= temperature <= 2
+    ):
+        _chat_error(400, "invalid_request", "temperature must be between 0 and 2")
+    if top_p is not None and (
+        isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not 0 < top_p <= 1
+    ):
+        _chat_error(400, "invalid_request", "top_p must be greater than 0 and at most 1")
+    if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
+        _chat_error(400, "invalid_request", "seed must be an integer")
+
+    principal = await authenticate(request, optional=True)
+    conversation_id = body.get("conversation_id")
+    if conversation_id is not None and (
+        not isinstance(conversation_id, str) or not REQUEST_ID_PATTERN.fullmatch(conversation_id)
+    ):
+        _chat_error(400, "invalid_request", "conversation_id must be URL-safe and at most 64 characters")
+    if conversation_id is not None and principal is None:
+        _chat_error(401, "unauthorized", "Conversations require an API key")
+    if principal is not None and principal.user_id is None:
+        _chat_error(401, "unauthorized", "A user API key is required for chat")
+    if conversation_id is not None and (
+        len(parsed_messages) != 1 or parsed_messages[0]["role"] != "user"
+    ):
+        _chat_error(400, "invalid_request", "A conversation turn must contain exactly one user message")
+
+    user_message = next(
+        (message["content"] for message in reversed(parsed_messages) if message["role"] == "user"),
+        None,
+    )
+    if user_message is None:
+        _chat_error(400, "invalid_request", "At least one user message is required")
+    context_messages = parsed_messages
+    if conversation_id is not None:
+        async with g.db.sessions() as session:
+            conversation = await session.scalar(
+                select(Conversation).where(
+                    Conversation.id == conversation_id,
+                    Conversation.user_id == principal.user_id,
+                )
+            )
+            if conversation is None:
+                _chat_error(404, "not_found", "Conversation not found")
+            turns = (
+                await session.execute(
+                    select(ConversationTurn)
+                    .where(ConversationTurn.conversation_id == conversation_id)
+                    .order_by(ConversationTurn.turn_index)
+                )
+            ).scalars().all()
+            if any(turn.status in {"queued", "running"} for turn in turns):
+                _chat_error(409, "conversation_busy", "A turn in this conversation is still active")
+            context_messages = []
+            for turn in turns:
+                context_messages.extend(
+                    (
+                        {"role": "user", "content": turn.user_message},
+                        {"role": "assistant", "content": turn.assistant_message or ""},
+                    )
+                )
+            context_messages.extend(parsed_messages)
+    new_conversation = False
+    if conversation_id is None and principal is not None:
+        conversation_id = uuid.uuid4().hex
+        new_conversation = True
+        now = utcnow()
+        async with g.db.sessions() as session:
+            async with session.begin():
+                session.add(
+                    Conversation(
+                        id=conversation_id,
+                        user_id=principal.user_id,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+
+    prompt = "\n".join(f"{message['role']}: {message['content']}" for message in context_messages)
+    if len(prompt) > 100000:
+        _chat_error(400, "invalid_request", "Combined message context is too long")
+    legacy_body = InferenceRequest(
+        model=model_id,
+        prompt=prompt,
+        max_tokens=max_tokens,
+        slo={"ttft_ms": 300000, "tpot_ms": 30000},
+    )
+    request.state.contract_chat = True
+    request.state.chat_conversation_id = conversation_id
+    request.state.chat_user_message = user_message or prompt
+    request.state.chat_generation = {
+        "temperature": temperature,
+        "top_p": top_p,
+        "seed": seed,
+        "ignore_eos": ignore_eos,
+    }
+    try:
+        response = await infer(legacy_body, request)
+    except HTTPException:
+        if new_conversation:
+            async with g.db.sessions() as session:
+                async with session.begin():
+                    conversation = await session.get(Conversation, conversation_id)
+                    if conversation is not None:
+                        await session.delete(conversation)
+        raise
+    if response.status_code != 200:
+        if new_conversation:
+            async with g.db.sessions() as session:
+                async with session.begin():
+                    conversation = await session.get(Conversation, conversation_id)
+                    if conversation is not None:
+                        await session.delete(conversation)
+        return response
+
+    request_id = response.headers["X-Request-ID"]
+    async def openai_events():
+        finish_reason = "length"
+        event_name = "message"
+        for raw in response.body_iterator:
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            for line in raw.splitlines():
+                if line.startswith("event: "):
+                    event_name = line[7:]
+                elif line.startswith("data: "):
+                    data = line[6:]
+                    if data == "[DONE]":
+                        continue
+                    try:
+                        item = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    if event_name == "token":
+                        text = item.get("text", "")
+                        chunk = {
+                            "id": request_id,
+                            "object": "chat.completion.chunk",
+                            "created": int(time.time()),
+                            "model": model_id,
+                            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": None}],
+                        }
+                        if conversation_id:
+                            chunk["conversation_id"] = conversation_id
+                        yield f"data: {json.dumps(chunk)}\n\n"
+                    elif event_name == "complete":
+                        finish_reason = item.get(
+                            "finish_reason",
+                            "length" if item.get("completion_tokens", 0) >= max_tokens else "stop",
+                        )
+                    elif event_name == "error":
+                        yield f"data: {json.dumps({'error': {'code': 'internal', 'message': item.get('message', 'Inference failed')}})}\n\n"
+                        return
+                    elif event_name == "cancelled":
+                        yield f"data: {json.dumps({'error': {'code': 'internal', 'message': 'Request cancelled'}})}\n\n"
+                        return
+        final_chunk = {
+            "id": request_id,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model_id,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        }
+        if conversation_id:
+            final_chunk["conversation_id"] = conversation_id
+        yield f"data: {json.dumps(final_chunk)}\n\n"
+        yield "data: [DONE]\n\n"
+
+    if stream:
+        return StreamingResponse(
+            openai_events(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "X-Request-ID": request_id,
+                **({"X-Conversation-Id": conversation_id} if conversation_id else {}),
+            },
+        )
+
+    collected = []
+    finish_reason = "length"
+    async for event in openai_events():
+        data = event.removeprefix("data: ").strip()
+        if data == "[DONE]":
+            break
+        chunk = json.loads(data)
+        if "error" in chunk:
+            _chat_error(500, "internal", chunk["error"]["message"])
+        choice = chunk["choices"][0]
+        collected.append(choice["delta"].get("content", ""))
+        if choice["finish_reason"] is not None:
+            finish_reason = choice["finish_reason"]
+    return JSONResponse(
+        {
+            "id": request_id,
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": model_id,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(collected)}, "finish_reason": finish_reason}],
+        },
+        headers={
+            "X-Request-ID": request_id,
+            **({"X-Conversation-Id": conversation_id} if conversation_id else {}),
+        },
+    )
 
 
 @app.post("/v1/infer")
 async def infer(body: InferenceRequest, request: Request):
     g = request.app.state.gateway
+    contract_chat = bool(getattr(request.state, "contract_chat", False))
     principal = await authenticate(request, optional=True)
     owner_user_id = principal.user_id if principal is not None else None
     owner_key_hash = principal.key_hash if principal is not None else None
@@ -244,7 +528,11 @@ async def infer(body: InferenceRequest, request: Request):
         raise HTTPException(409, "Duplicate request ID")
     g.sequence += 1
     job = Job(arrival + body.slo.ttft_ms / 1000, g.sequence, rid, body, tokens, arrival, asyncio.get_running_loop().create_future())
-    record = {"id": rid, "model": body.model, "arrival": time.time(), "status": "queued", "mode": g.mode,
+    created_at = utcnow()
+    conversation_id = getattr(request.state, "chat_conversation_id", None)
+    user_prompt = getattr(request.state, "chat_user_message", body.prompt)
+    record = {"id": rid, "model": body.model, "conversation_id": conversation_id,
+              "arrival": time.time(), "status": "queued", "mode": g.mode,
               "slo": body.slo.model_dump(), "prompt_tokens": len(tokens), "max_tokens": body.max_tokens}
     g.live[rid] = record
     g.jobs[rid] = job
@@ -252,32 +540,11 @@ async def infer(body: InferenceRequest, request: Request):
         g.record(record, owner_user_id)
     g.arrivals.append(time.time())
     g.counts["accepted"] += 1
+    g.counts["input_tokens"] += len(tokens)
     heapq.heappush(g.queue, job)
-    # Wait before sending HTTP headers so admission timeout can remain an HTTP 503.
-    try:
-        while not job.assigned.done():
-            if await request.is_disconnected():
-                raise asyncio.CancelledError()
-            if time.monotonic() - arrival > g.queue_timeout:
-                record["status"] = "failed"
-                record["error"] = "No worker available before queue timeout"
-                g.counts["rejected"] += 1
-                raise HTTPException(503, record["error"])
-            await asyncio.sleep(.02)
-        replica, prediction = job.assigned.result()
-    except (asyncio.CancelledError, HTTPException):
-        job.cancelled = True
-        # A dispatch may race a disconnect during the await above.
-        if job.assigned.done() and not job.assigned.cancelled() and job.assigned.exception() is None:
-            r, _ = job.assigned.result()
-            g.reservations[r["id"]] -= 1
-        if record["status"] != "failed":
-            record["status"] = "cancelled"
-        g.live.pop(rid, None)
-        g.jobs.pop(rid, None)
-        raise
-
-    if owner_user_id is not None:
+    async def persist_acceptance():
+        if owner_user_id is None:
+            return
         try:
             async with g.db.sessions() as session:
                 async with session.begin():
@@ -295,15 +562,46 @@ async def infer(body: InferenceRequest, request: Request):
                     session.add(InferenceRequestRecord(
                         id=rid,
                         user_id=owner_user_id,
+                        conversation_id=conversation_id,
                         model=body.model,
-                        prompt=body.prompt,
+                        prompt=user_prompt,
                         status="queued",
                         attempts=1,
-                        created_at=utcnow(),
+                        created_at=created_at,
                     ))
+                    if conversation_id:
+                        turn_index = await session.scalar(
+                            select(func.count()).select_from(ConversationTurn).where(
+                                ConversationTurn.conversation_id == conversation_id
+                            )
+                        )
+                        session.add(
+                            ConversationTurn(
+                                id=uuid.uuid4().hex,
+                                conversation_id=conversation_id,
+                                request_id=rid,
+                                turn_index=turn_index or 0,
+                                user_message=user_prompt,
+                                assistant_message=None,
+                                status="queued",
+                            )
+                        )
+                        await session.execute(
+                            update(Conversation)
+                            .where(Conversation.id == conversation_id)
+                            .values(updated_at=created_at)
+                        )
         except HTTPException:
             job.cancelled = True
-            g.reservations[replica["id"]] -= 1
+            if (
+                job.reserved
+                and job.assigned.done()
+                and not job.assigned.cancelled()
+                and job.assigned.exception() is None
+            ):
+                reserved_replica, _ = job.assigned.result()
+                g.reservations[reserved_replica["id"]] -= 1
+                job.reserved = False
             g.live.pop(rid, None)
             g.jobs.pop(rid, None)
             g.requests.pop(rid, None)
@@ -311,12 +609,49 @@ async def infer(body: InferenceRequest, request: Request):
             raise
         except SQLAlchemyError:
             job.cancelled = True
-            g.reservations[replica["id"]] -= 1
+            if (
+                job.reserved
+                and job.assigned.done()
+                and not job.assigned.cancelled()
+                and job.assigned.exception() is None
+            ):
+                reserved_replica, _ = job.assigned.result()
+                g.reservations[reserved_replica["id"]] -= 1
+                job.reserved = False
             g.live.pop(rid, None)
             g.jobs.pop(rid, None)
             g.requests.pop(rid, None)
             g.counts["accepted"] -= 1
             raise_api_error(500, "internal", "Could not persist the accepted request")
+
+    if contract_chat:
+        await persist_acceptance()
+        replica = prediction = None
+    else:
+        # Keep the legacy endpoint's admission timeout semantics.
+        try:
+            while not job.assigned.done():
+                if await request.is_disconnected():
+                    raise asyncio.CancelledError()
+                if time.monotonic() - arrival > g.queue_timeout:
+                    record["status"] = "failed"
+                    record["error"] = "No worker available before queue timeout"
+                    g.counts["rejected"] += 1
+                    raise HTTPException(503, record["error"])
+                await asyncio.sleep(.02)
+            replica, prediction = job.assigned.result()
+        except (asyncio.CancelledError, HTTPException):
+            job.cancelled = True
+            if job.assigned.done() and not job.assigned.cancelled() and job.assigned.exception() is None:
+                r, _ = job.assigned.result()
+                g.reservations[r["id"]] -= 1
+                job.reserved = False
+            if record["status"] != "failed":
+                record["status"] = "cancelled"
+            g.live.pop(rid, None)
+            g.jobs.pop(rid, None)
+            raise
+        await persist_acceptance()
 
     async def output():
         events = asyncio.Queue()
@@ -328,25 +663,58 @@ async def infer(body: InferenceRequest, request: Request):
                 async with session.begin():
                     await session.execute(
                         update(InferenceRequestRecord)
-                        .where(InferenceRequestRecord.id == rid)
+                        .where(
+                            InferenceRequestRecord.id == rid,
+                            InferenceRequestRecord.status != "completed",
+                        )
                         .values(**values)
                     )
+                    if conversation_id:
+                        turn_values = {"status": values["status"]} if "status" in values else {}
+                        if "result_content" in values:
+                            turn_values["assistant_message"] = values["result_content"]
+                        if turn_values:
+                            await session.execute(
+                                update(ConversationTurn)
+                                .where(ConversationTurn.request_id == rid)
+                                .values(**turn_values)
+                            )
 
         async def produce():
+            nonlocal replica, prediction
             g.executions[rid] = asyncio.current_task()
             first = last = None
             token_count = 0
             gaps = []
             usage_count = None
+            worker_finish_reason = None
             output_text = []
+            started_persisted = False
             try:
                 if job.cancelled:
                     raise asyncio.CancelledError()
+                if contract_chat:
+                    while not job.assigned.done():
+                        if owner_user_id is None and await request.is_disconnected():
+                            raise asyncio.CancelledError()
+                        if time.monotonic() - arrival > g.queue_timeout:
+                            record["status"] = "running"
+                            if owner_user_id is not None:
+                                await persist(status="running", started_at=utcnow())
+                                started_persisted = True
+                            raise RuntimeError("No worker available before queue timeout")
+                        await asyncio.sleep(.02)
+                    if job.cancelled:
+                        raise RuntimeError("Request cancelled")
+                    replica, prediction = job.assigned.result()
                 record["status"] = "running"
                 if owner_user_id is not None:
                     await persist(status="running", started_at=utcnow())
+                    started_persisted = True
                 await events.put(sse("metadata", {**record, "queue_ms": (time.monotonic() - arrival) * 1000}))
                 payload = {**body.model_dump(), "prediction": prediction, "token_ids": tokens}
+                if contract_chat:
+                    payload.update(request.state.chat_generation)
                 async with g.client.stream("POST", replica["endpoint"] + "/generate", json=payload) as upstream:
                     upstream.raise_for_status()
                     event = "message"
@@ -360,6 +728,8 @@ async def infer(body: InferenceRequest, request: Request):
                             if event == "usage":
                                 usage_count = item.get("completion_tokens")
                                 record["observed_cached_tokens"] = (item.get("prompt_tokens_details") or {}).get("cached_tokens")
+                            if event == "end":
+                                worker_finish_reason = item.get("finish_reason")
                             if event == "token":
                                 now = time.monotonic()
                                 if first is None:
@@ -377,21 +747,33 @@ async def infer(body: InferenceRequest, request: Request):
                 tpot = (last - first) * 1000 / (total_tokens - 1) if total_tokens > 1 and gaps else None
                 record.update(status="completed", completion_tokens=total_tokens, actual_tpot_ms=tpot,
                               inter_chunk_ms=gaps[-1000:], token_timing="tokens" if g.mode == "simulation" else "stream chunks; TPOT uses usage count",
-                              completed_at=time.time())
+                              completed_at=time.time(),
+                              finish_reason=(
+                                  worker_finish_reason
+                                  if worker_finish_reason in {"stop", "length"}
+                                  else "length" if total_tokens >= body.max_tokens else "stop"
+                              ))
                 record["slo_met"] = first is not None and record["actual_ttft_ms"] <= body.slo.ttft_ms and (tpot is None or tpot <= body.slo.tpot_ms)
                 record["prediction_error_ms"] = record.get("actual_ttft_ms", 0) - prediction["ttft_ms"]
+                g.ttft_observations.append((first - arrival) if first is not None else 0)
+                g.e2e_observations.append(time.monotonic() - arrival)
+                g.counts["output_tokens"] += total_tokens
                 if g.mode == "simulation" and first is not None:
                     g.cache.put(model["id"] + ":" + model["revision"], tokens, replica["id"])
                 g.counts["completed"] += 1
                 g.counts["slo_met"] += int(record["slo_met"])
                 if owner_user_id is not None:
                     await persist(status="completed", finished_at=utcnow(), result_content="".join(output_text),
-                                  finish_reason="length" if total_tokens >= body.max_tokens else "stop",
+                                  finish_reason=record["finish_reason"],
                                   output_tokens=total_tokens, error_code=None, error_message=None)
                 await events.put(sse("complete", record))
             except asyncio.CancelledError:
                 record["status"] = "cancelled"
+                g.counts["failed"] += 1
                 if owner_user_id is not None:
+                    if contract_chat and not started_persisted:
+                        await persist(status="running", started_at=utcnow())
+                        started_persisted = True
                     await persist(status="failed", finished_at=utcnow(), error_code="cancelled",
                                   error_message="Request was cancelled")
                 if job.cancelled:
@@ -400,16 +782,26 @@ async def infer(body: InferenceRequest, request: Request):
                     raise
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
                 record.update(status="failed", error=f"Inference failed: {type(exc).__name__}")
+                g.counts["failed"] += 1
                 if owner_user_id is not None:
                     await persist(status="failed", finished_at=utcnow(), error_code="internal",
                                   error_message=record["error"])
                 await events.put(sse("error", {"id": rid, "message": record["error"]}))
             except SQLAlchemyError:
                 record.update(status="failed", error="Inference result could not be persisted")
+                g.counts["failed"] += 1
                 logger.exception("Could not persist inference result %s", rid)
                 await events.put(sse("error", {"id": rid, "message": record["error"]}))
             finally:
-                g.reservations[replica["id"]] -= 1
+                if (
+                    job.reserved
+                    and job.assigned.done()
+                    and not job.assigned.cancelled()
+                    and job.assigned.exception() is None
+                ):
+                    reserved_replica, _ = job.assigned.result()
+                    g.reservations[reserved_replica["id"]] -= 1
+                    job.reserved = False
                 g.live.pop(rid, None)
                 g.jobs.pop(rid, None)
                 g.executions.pop(rid, None)
@@ -457,6 +849,15 @@ async def cancel(rid: str, request: Request):
         task = g.executions.get(rid)
         if task:
             task.cancel()
+        elif (
+            job.reserved
+            and job.assigned.done()
+            and not job.assigned.cancelled()
+            and job.assigned.exception() is None
+        ):
+            replica, _ = job.assigned.result()
+            g.reservations[replica["id"]] -= 1
+            job.reserved = False
     return {"id": rid, "status": "cancelled", "was_active": job is not None}
 
 
@@ -504,6 +905,97 @@ async def request_detail(rid: str, request: Request):
     }
 
 
+@app.get("/v1/history")
+async def history(request: Request, limit: int = 50, before: str | None = None):
+    principal = await authenticate(request)
+    if principal.user_id is None:
+        raise_api_error(401, "unauthorized", "A user API key is required")
+    if not 1 <= limit <= 200:
+        _chat_error(400, "invalid_request", "limit must be between 1 and 200")
+
+    async with request.app.state.gateway.db.sessions() as session:
+        query = select(InferenceRequestRecord).where(
+            InferenceRequestRecord.user_id == principal.user_id
+        )
+        if before is not None:
+            cursor = await session.scalar(
+                select(InferenceRequestRecord).where(
+                    InferenceRequestRecord.id == before,
+                    InferenceRequestRecord.user_id == principal.user_id,
+                )
+            )
+            if cursor is None:
+                _chat_error(400, "invalid_request", "Invalid history cursor")
+            query = query.where(
+                (InferenceRequestRecord.created_at < cursor.created_at)
+                | (
+                    (InferenceRequestRecord.created_at == cursor.created_at)
+                    & (InferenceRequestRecord.id < cursor.id)
+                )
+            )
+        records = (
+            await session.execute(
+                query.order_by(
+                    InferenceRequestRecord.created_at.desc(),
+                    InferenceRequestRecord.id.desc(),
+                ).limit(limit + 1)
+            )
+        ).scalars().all()
+
+    has_more = len(records) > limit
+    records = records[:limit]
+    return {
+        "items": [
+            {
+                "id": record.id,
+                "conversation_id": record.conversation_id,
+                "status": record.status,
+                "created_at": timestamp(record.created_at),
+                "finished_at": timestamp(record.finished_at),
+                "prompt": record.prompt,
+                "result": record.result_content if record.status == "completed" else None,
+            }
+            for record in records
+        ],
+        "next_before": records[-1].id if has_more and records else None,
+    }
+
+
+@app.get("/v1/conversations/{conversation_id}")
+async def get_conversation(conversation_id: str, request: Request):
+    principal = await authenticate(request)
+    if principal.user_id is None:
+        _chat_error(404, "not_found", "Conversation not found")
+    async with request.app.state.gateway.db.sessions() as session:
+        conversation = await session.scalar(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == principal.user_id,
+            )
+        )
+        if conversation is None:
+            _chat_error(404, "not_found", "Conversation not found")
+        turns = (
+            await session.execute(
+                select(ConversationTurn)
+                .where(ConversationTurn.conversation_id == conversation_id)
+                .order_by(ConversationTurn.turn_index)
+            )
+        ).scalars().all()
+    return {
+        "id": conversation_id,
+        "turns": [
+            {
+                "request_id": turn.request_id,
+                "user_message": turn.user_message,
+                "assistant_message": turn.assistant_message,
+                "status": turn.status,
+            }
+            for turn in turns
+        ],
+    }
+
+
 @app.post("/v1/org/users", status_code=201)
 async def create_user(body: CreateUserBody, request: Request):
     principal = await authenticate(request)
@@ -545,6 +1037,82 @@ async def delete_user(user_id: str, request: Request):
 @app.get("/metrics")
 async def metrics(request: Request):
     g = request.app.state.gateway
-    lines = [f"inference_{k}_total {v}" for k, v in g.counts.items()]
-    lines.append(f"inference_queue_depth {sum(not j.cancelled for j in g.queue)}")
-    return Response("\n".join(lines) + "\n", media_type="text/plain")
+    lines = [
+        "# HELP llm_requests_total Requests by outcome.",
+        "# TYPE llm_requests_total counter",
+        f'llm_requests_total{{outcome="completed"}} {g.counts["completed"]}',
+        f'llm_requests_total{{outcome="failed"}} {g.counts["failed"]}',
+        f'llm_requests_total{{outcome="rejected"}} {g.counts["rejected"]}',
+        "# HELP llm_input_tokens_total Input tokens accepted for inference.",
+        "# TYPE llm_input_tokens_total counter",
+        f'llm_input_tokens_total {g.counts["input_tokens"]}',
+        "# HELP llm_output_tokens_total Output tokens generated.",
+        "# TYPE llm_output_tokens_total counter",
+        f'llm_output_tokens_total {g.counts["output_tokens"]}',
+    ]
+
+    buckets = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+    for metric_name, values, help_text in (
+        ("llm_ttft_seconds", g.ttft_observations, "Time to first generated token."),
+        ("llm_e2e_latency_seconds", g.e2e_observations, "End-to-end inference latency."),
+    ):
+        lines.extend((f"# HELP {metric_name} {help_text}", f"# TYPE {metric_name} histogram"))
+        for bound in buckets:
+            count = sum(value <= bound for value in values)
+            lines.append(f'{metric_name}_bucket{{le="{bound:g}"}} {count}')
+        lines.append(f'{metric_name}_bucket{{le="+Inf"}} {len(values)}')
+        lines.append(f"{metric_name}_sum {sum(values):.9f}")
+        lines.append(f"{metric_name}_count {len(values)}")
+
+    lines.extend(
+        (
+            "# HELP llm_queue_depth Number of queued requests.",
+            "# TYPE llm_queue_depth gauge",
+            f"llm_queue_depth {sum(not job.cancelled for job in g.queue)}",
+            "# HELP llm_worker_up Whether a worker is ready to serve.",
+            "# TYPE llm_worker_up gauge",
+        )
+    )
+    now = time.time()
+    for replica in g.registry.get("replicas", []):
+        worker_up = int(
+            replica.get("state") == "ready"
+            and now - replica.get("heartbeat", 0) <= 10
+        )
+        component_id = str(replica.get("component_id", replica.get("id", "unknown"))).replace('"', '\\"')
+        lines.append(f'llm_worker_up{{component="{component_id}"}} {worker_up}')
+
+    lines.extend(
+        (
+            "# HELP llm_gpu_energy_joules_total GPU energy consumed in joules.",
+            "# TYPE llm_gpu_energy_joules_total counter",
+        )
+    )
+    nvml_initialized = False
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        nvml_initialized = True
+        visible = os.getenv("CUDA_VISIBLE_DEVICES", "")
+        gpu_labels = [value.strip() for value in visible.split(",") if value.strip()]
+        for index in range(pynvml.nvmlDeviceGetCount()):
+            label = gpu_labels[index] if index < len(gpu_labels) else str(index)
+            handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+            try:
+                energy_joules = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle) / 1000
+            except pynvml.NVMLError as exc:
+                logger.warning("GPU energy counter unavailable for GPU %s: %s", label, exc)
+                continue
+            lines.append(f'llm_gpu_energy_joules_total{{gpu="{label}"}} {energy_joules:.3f}')
+    except ImportError:
+        logger.info("NVML is unavailable; GPU energy samples are not exported")
+    except pynvml.NVMLError as exc:
+        logger.warning("Could not read GPU energy counters: %s", exc)
+    finally:
+        if nvml_initialized:
+            try:
+                pynvml.nvmlShutdown()
+            except pynvml.NVMLError as exc:
+                logger.warning("Could not shut down NVML: %s", exc)
+    return Response("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")

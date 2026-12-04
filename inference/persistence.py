@@ -3,7 +3,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, select
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -112,6 +112,36 @@ class Database:
 
     async def close(self):
         await self.engine.dispose()
+
+    async def recover_interrupted_requests(self):
+        now = utcnow()
+        async with self.sessions() as session:
+            async with session.begin():
+                await session.execute(
+                    update(InferenceRequestRecord)
+                    .where(InferenceRequestRecord.status == "queued")
+                    .values(status="running", started_at=now)
+                )
+                await session.execute(
+                    update(ConversationTurn)
+                    .where(ConversationTurn.status == "queued")
+                    .values(status="running")
+                )
+                await session.execute(
+                    update(InferenceRequestRecord)
+                    .where(InferenceRequestRecord.status == "running")
+                    .values(
+                        status="failed",
+                        finished_at=now,
+                        error_code="internal",
+                        error_message="Gateway restarted while the request was active",
+                    )
+                )
+                await session.execute(
+                    update(ConversationTurn)
+                    .where(ConversationTurn.status == "running")
+                    .values(status="failed")
+                )
 
     async def resolve_user(self, api_key):
         async with self.sessions() as session:

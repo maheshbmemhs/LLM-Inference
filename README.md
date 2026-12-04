@@ -13,6 +13,8 @@ Open **http://127.0.0.1:8501**. API documentation: http://127.0.0.1:8000/docs. W
 
 The RTX 3050 6GB configuration uses FP16, a 2,048-token total context, at most 512 output tokens, and one active inference request. Additional requests wait in the gateway's EDF queue. One physical GPU means one real replica: the controller reports capacity pressure rather than inventing additional GPU capacity. The catalog and control plane retain support for additional models and GPU nodes.
 
+This laptop configuration is separate from the shared System Contract v0.2 target. Measured runs must use the agreed Qwen3.5-9B or Qwen3.5-27B revision, tokenizer, dtype, and cloud GPU type. The contract's Qwen3.5-2B revision is development-only; the current local Qwen2.5 catalog and synthetic simulation are not evidence of contract or GPU conformance.
+
 For installation on this machine, `bash scripts/setup_local_gpu.sh` creates a Python 3.12 environment and downloads the pinned model. This is a substantial download. All models, dependencies, caches, and temporary download data use the external volume:
 
 | Data | Location |
@@ -25,7 +27,7 @@ The repository slash becomes `--` in the model directory. The launcher requires 
 
 ## Behavior
 
-The playground accepts prompt, model, output limit, TTFT target, and TPOT target. It streams actual generated text and displays routing predictions alongside observed latency. It does not offer server-side cancellation because the anonymous UI has no authenticated user identity. The public dashboard polls every two seconds and shows aggregate metrics, replicas, telemetry freshness, and lifecycle events; it does not expose request IDs or individual request traces. The gateway retains up to 1,000 request summaries in memory.
+The playground accepts a prompt, model, output limit, temperature, and an optional conversation. Enter a user API key in the sidebar for private history, request details, conversation continuation, and owner-only cancellation. The optional user-creation panel accepts an admin key as a masked input and shows a newly generated user key only after creation. Simulation mode is explicitly labeled synthetic. The overview keeps aggregate metrics, replicas, telemetry freshness, and lifecycle events and adds the signed-in user's paginated request history.
 
 Authenticated request cancellation and request-detail access use Bearer API keys stored as hashes in the local SQLite user store. Create users with the admin-only `/v1/org/users` endpoint; the generated key is returned once and can be revoked by deleting its user. Anonymous inference remains available, but anonymous requests cannot be cancelled by ID or read through the request-detail endpoint. Never put API keys in client logs or responses.
 
@@ -56,10 +58,13 @@ curl -N http://127.0.0.1:8000/v1/infer \
   -d '{"model":"Qwen2.5-1.5B-Instruct","prompt":"Explain distributed systems","max_tokens":80,"slo":{"ttft_ms":500,"tpot_ms":50}}'
 ```
 
-- `GET /v1/models`: catalog, limits, and serving mode.
-- `POST /v1/infer`: SSE metadata, token, completion, and error events. Anonymous requests or user Bearer keys are accepted. Queue saturation returns 429; no available worker within 30 seconds returns 503.
+- `GET /v1/models`: OpenAI-compatible model list.
+- `POST /v1/chat/completions`: OpenAI-compatible streaming and non-streaming chat responses. Authenticated requests are persisted and create or continue a conversation; anonymous requests are not persisted.
+- `GET /v1/history`: authenticated, user-scoped request history with cursor pagination.
+- `GET /v1/conversations/{id}`: authenticated conversation turns.
+- `POST /v1/infer`: legacy SSE metadata, token, completion, and error events. Anonymous requests or user Bearer keys are accepted. Queue saturation returns 429; no available worker within 30 seconds returns 503.
 - `GET /v1/dashboard`: public aggregate metrics, replicas, and operational events; no per-request details.
-- `GET /v1/requests/{id}`: authenticated owner-only routing trace and observed results; anonymous requests are not readable.
+- `GET /v1/requests/{id}`: authenticated owner-only request status and result; anonymous requests are not readable.
 - `POST /v1/requests/{id}/cancel`: authenticated owner-only cancellation for active requests. Anonymous requests cannot be cancelled by request ID.
 - `/metrics`: Prometheus metrics on gateway, controller, and workers.
 
@@ -76,7 +81,7 @@ export GATEWAY_ADMIN_API_KEY="replace-with-a-local-secret"
 alembic upgrade head
 ```
 
-`POST /v1/org/users` and `DELETE /v1/org/users/{user_id}` require `Authorization: Bearer $GATEWAY_ADMIN_API_KEY`. A new user's generated API key is returned only by the creation response; pass it as `Authorization: Bearer <api_key>` for authenticated inference, request retrieval, and cancellation of that user's requests. Requests without an Authorization header can still use `POST /v1/infer`, but their prompts and results are not persisted, and their request IDs cannot be used to cancel or retrieve them.
+`POST /v1/org/users` and `DELETE /v1/org/users/{user_id}` require `Authorization: Bearer $GATEWAY_ADMIN_API_KEY`. A new user's generated API key is returned only by the creation response; pass it as `Authorization: Bearer <api_key>` for authenticated inference, history, conversation, request retrieval, and cancellation of that user's requests. Requests without an Authorization header can still use `POST /v1/chat/completions` or `/v1/infer`, but their prompts and results are not persisted, and their request IDs cannot be used to cancel or retrieve them.
 
 TTFT is measured from gateway receipt to first streamed output. Average TPOT uses engine completion-token counts; one-token TPOT is undefined. SSE chunks can contain multiple tokens, so `inter_chunk_ms` is chunk timing, not a claim of per-token timestamps.
 
@@ -104,6 +109,6 @@ The benchmark measures engine prefill histogram deltas separately from client TT
 
 For explicit synthetic testing, run the development environment's Python with `scripts/dev.py --simulation`. This produces synthetic output and latency, clearly labeled in the UI. It uses `config/models-simulation.json`; real mode uses `config/models.json`. Never use synthetic measurements as GPU results.
 
-Additional models have independent revisions, context limits, profiles, calibration, concurrency, and replica bounds in the catalog. `ROUTING_POLICY=round-robin` enables a comparison baseline; meaningful routing comparisons need multiple replicas. See [Kubernetes deployment](docs/kubernetes.md). This demo has one gateway/controller and no production HA. Authenticated users, API keys, and inference request results are stored locally in SQLite; live scheduling summaries remain in memory. The public dashboard exposes aggregate operational data, not per-request traces.
+Additional models have independent revisions, context limits, profiles, calibration, concurrency, and replica bounds in the catalog. `ROUTING_POLICY=round-robin` enables a comparison baseline; meaningful routing comparisons need multiple replicas. See [Kubernetes deployment](docs/kubernetes.md). This demo has one gateway/controller and no production HA. Authenticated users, API keys, and inference request results are stored locally in SQLite; live scheduling summaries remain in memory. A local SQLite file is not shared multi-gateway state, so this topology does not claim cross-gateway consistency or the contract's component-fault recovery behavior.
 
 Validated on this RTX 3050: real Qwen streaming and cancellation passed, Streamlit was exercised against the live GPU backend, and local prefix reuse was confirmed by engine-reported cached tokens. The local calibration now contains measured cold-prefill timings. See [validation results and limitations](docs/validation-local.md) and [raw benchmark observations](docs/benchmark-local.json). This validation does not establish distributed Mooncake reuse or a live Kubernetes deployment.

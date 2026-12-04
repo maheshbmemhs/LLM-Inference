@@ -43,15 +43,34 @@ h2,h3{color:#21364e!important}
 </style>""", unsafe_allow_html=True)
 
 
-def get(path):
-    response = httpx.get(API + path, timeout=3)
+def get(path, api_key=None, params=None):
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+    response = httpx.get(API + path, headers=headers, params=params, timeout=3)
     response.raise_for_status()
     return response.json()
 
 
 @st.cache_data(ttl=10)
 def models():
-    return get("/v1/models")
+    response = get("/v1/models")
+    if "models" in response:
+        return response
+    return {
+        "mode": os.getenv("INFERENCE_MODE", "gpu"),
+        "models": [
+            {"id": item["id"], "max_output_tokens": int(os.getenv("MAX_OUTPUT_TOKENS", "1024"))}
+            for item in response.get("data", [])
+        ],
+    }
+
+
+def api_error(response):
+    try:
+        body = response.json()
+    except ValueError:
+        return f"Service returned HTTP {response.status_code}"
+    error = body.get("error", {})
+    return error.get("message", f"Service returned HTTP {response.status_code}")
 
 
 def milliseconds(value):
@@ -87,14 +106,27 @@ def render_trace(trace, include_candidates=True):
         st.error(trace["error"])
 
 
-def stream_request(payload, rid, events, stop):
+def stream_request(payload, rid, events, stop, api_key):
     # One private queue per browser session. Only this active request contains prompt/output.
     try:
+        headers = {"X-Request-ID": rid}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         with httpx.Client(timeout=httpx.Timeout(300, connect=5)) as client:
-            with client.stream("POST", API + "/v1/infer", json=payload, headers={"X-Request-ID": rid}) as response:
+            with client.stream("POST", API + "/v1/chat/completions", json=payload, headers=headers) as response:
                 if not response.is_success:
-                    body = json.loads(response.read())
-                    raise RuntimeError(str(body.get("detail", response.status_code)))
+                    response.read()
+                    raise RuntimeError(api_error(response))
+                rid = response.headers.get("x-request-id", rid)
+                events.put(
+                    (
+                        "accepted",
+                        {
+                            "id": rid,
+                            "conversation_id": response.headers.get("x-conversation-id"),
+                        },
+                    )
+                )
                 event = "message"
                 for line in response.iter_lines():
                     if stop.is_set():
@@ -102,7 +134,23 @@ def stream_request(payload, rid, events, stop):
                     if line.startswith("event: "):
                         event = line[7:]
                     elif line.startswith("data: "):
-                        events.put((event, json.loads(line[6:])))
+                        value = line[6:]
+                        if value == "[DONE]":
+                            events.put(("complete", {}))
+                            continue
+                        item = json.loads(value)
+                        if event == "message" and "choices" in item:
+                            events.put(("running", {"id": rid}))
+                            choice = item["choices"][0]
+                            delta = choice.get("delta", {})
+                            if delta.get("content"):
+                                events.put(("token", {"text": delta["content"]}))
+                            if choice.get("finish_reason") is not None:
+                                events.put(("complete", item))
+                        elif event == "message" and "error" in item:
+                            events.put(("error", item["error"]))
+                        else:
+                            events.put((event, item))
     except Exception as exc:
         if not stop.is_set():
             events.put(("error", {"message": str(exc)}))
@@ -113,7 +161,34 @@ def stream_request(payload, rid, events, stop):
 with st.sidebar:
     st.markdown('<div class="brand"><span class="brand-mark">◈</span>Inference<br>&nbsp;&nbsp;&nbsp;Observatory</div>', unsafe_allow_html=True)
     st.caption("SLO-AWARE MODEL SERVING")
-    page = st.radio("Navigation", ["Overview", "Playground"], label_visibility="collapsed")
+    page = st.radio(
+        "Navigation", ["Overview", "Playground"],
+        label_visibility="collapsed", key="navigation_page",
+    )
+    api_key = st.text_input("User API key", type="password", key="user_api_key")
+    api_key = api_key.strip() or None
+    with st.expander("Create a user (admin)"):
+        st.caption("Use the deployment admin key only here. It is not used for inference.")
+        admin_key = st.text_input("Admin API key", type="password", key="admin_api_key")
+        new_user_name = st.text_input("New user name", key="new_user_name")
+        created_api_key = None
+        if st.button("Create user", key="create_user"):
+            try:
+                created = httpx.post(
+                    API + "/v1/org/users",
+                    headers={"Authorization": f"Bearer {admin_key}"},
+                    json={"name": new_user_name},
+                    timeout=5,
+                )
+                if created.status_code != 201:
+                    st.error(api_error(created))
+                else:
+                    created_api_key = created.json()["api_key"]
+                    st.success("User created. Copy this key now; it will not be shown again.")
+            except httpx.HTTPError:
+                st.error("Could not reach the user service.")
+        if created_api_key:
+            st.code(created_api_key)
 
 try:
     catalog = models()
@@ -130,7 +205,7 @@ st.title("System overview" if page == "Overview" else "Inference playground")
 st.caption(
     "A live read on traffic, latency objectives, and serving capacity."
     if page == "Overview"
-    else "Send a prompt, set latency targets, and inspect how it was routed."
+    else "Send a prompt, choose an output limit, and inspect the streamed response."
 )
 if "run" not in st.session_state:
     st.session_state.run = None
@@ -139,14 +214,29 @@ if page == "Playground":
     left, right = st.columns([1.1, 1], gap="large")
     with left, st.container(border=True):
         st.subheader("Request playground")
-        st.caption("BEST EFFORT · Requests still run when no replica meets both targets.")
+        st.caption("Chat completions stream from the configured model.")
         model = st.selectbox("Model", [m["id"] for m in catalog["models"]])
         prompt = st.text_area("Prompt", "Explain how distributed systems coordinate independent workers.", height=180)
-        a, b, c = st.columns(3)
+        a, b = st.columns(2)
         max_output = next(m["max_output_tokens"] for m in catalog["models"] if m["id"] == model)
         maximum = a.number_input("Max output tokens", 1, max_output, min(512, max_output))
-        ttft = b.number_input("TTFT target · ms", 1, 300000, 500)
-        tpot = c.number_input("TPOT target · ms", 1, 30000, 50)
+        temperature = b.number_input("Temperature", 0.0, 2.0, 0.7, step=0.1)
+        conversation_id = None
+        if api_key:
+            try:
+                history = get("/v1/history", api_key, params={"limit": 50})["items"]
+                conversations = list(dict.fromkeys(
+                    item["conversation_id"] for item in history if item.get("conversation_id")
+                ))
+            except (httpx.HTTPError, ValueError, KeyError):
+                conversations = []
+            options = [None, *conversations]
+            conversation_id = st.selectbox(
+                "Conversation",
+                options,
+                format_func=lambda value: "New conversation" if value is None else value,
+                key="playground_conversation",
+            )
         if st.button("▶ Run inference", type="primary", use_container_width=True):
             previous = st.session_state.run
             if previous and previous["status"] in ("queued", "executing"):
@@ -156,10 +246,25 @@ if page == "Playground":
             else:
                 rid = uuid.uuid4().hex
                 events, stop = queue.Queue(), threading.Event()
-                run = {"id": rid, "events": events, "stop": stop, "status": "queued", "text": "", "trace": None, "error": None}
+                run = {
+                    "id": rid, "events": events, "stop": stop, "status": "queued",
+                    "text": "", "trace": None, "error": None, "conversation_id": conversation_id,
+                }
                 st.session_state.run = run
-                threading.Thread(target=stream_request, args=({"model": model, "prompt": prompt, "max_tokens": maximum,
-                                 "slo": {"ttft_ms": ttft, "tpot_ms": tpot}}, rid, events, stop), daemon=True).start()
+                payload = {
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": maximum,
+                    "temperature": temperature,
+                    "stream": True,
+                }
+                if conversation_id:
+                    payload["conversation_id"] = conversation_id
+                threading.Thread(
+                    target=stream_request,
+                    args=(payload, rid, events, stop, api_key),
+                    daemon=True,
+                ).start()
 
     @st.fragment(run_every="500ms")
     def live_result():
@@ -172,8 +277,12 @@ if page == "Playground":
             event, data = run["events"].get_nowait()
             if run["stop"].is_set():
                 continue
-            if event == "metadata":
+            if event == "accepted":
+                run.update(id=data["id"], conversation_id=data.get("conversation_id") or run.get("conversation_id"))
+            elif event == "metadata":
                 run.update(trace=data, status="executing")
+            elif event == "running":
+                run["status"] = "executing"
             elif event == "token":
                 run["text"] += data["text"]
             elif event == "complete":
@@ -184,8 +293,25 @@ if page == "Playground":
                 run.update(error="Stream ended before completion", status="failed")
         st.subheader("Response")
         st.caption(run["status"].upper())
-        if run["status"] in ("queued", "executing"):
-            st.caption("Cancellation requires authentication. The anonymous playground cannot cancel server-side requests.")
+        if run.get("conversation_id"):
+            st.caption(f"Conversation {run['conversation_id']}")
+        if run["status"] in ("queued", "executing") and api_key:
+            if st.button("Cancel request", key="cancel_request"):
+                try:
+                    cancelled = httpx.post(
+                        API + f"/v1/requests/{run['id']}/cancel",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        timeout=5,
+                    )
+                    if cancelled.is_success:
+                        run["stop"].set()
+                        run.update(status="cancelled")
+                    else:
+                        st.error(api_error(cancelled))
+                except httpx.HTTPError:
+                    st.error("Could not reach the request service.")
+        elif run["status"] in ("queued", "executing"):
+            st.caption("Cancellation requires authentication; sign in with a user API key.")
         if run["error"]:
             st.error(run["error"])
         # Plain text prevents model output becoming HTML or markdown UI controls.
@@ -259,7 +385,63 @@ else:
         recent, activity = st.columns([1.35, 1], gap="large")
         with recent, st.container(border=True):
             st.subheader("Request history")
-            st.caption("Request IDs and per-request details are hidden from the public dashboard.")
+            if not api_key:
+                st.caption("Enter your user API key in the sidebar to view private request history.")
+            else:
+                cursor = st.session_state.get("history_before")
+                try:
+                    history_page = get(
+                        "/v1/history", api_key,
+                        params={"limit": 10, **({"before": cursor} if cursor else {})},
+                    )
+                    items = history_page["items"]
+                    if not items:
+                        st.caption("No requests in this page.")
+                    else:
+                        by_id = {item["id"]: item for item in items}
+                        selected_id = st.selectbox(
+                            "Requests",
+                            list(by_id),
+                            format_func=lambda value: (
+                                f"{by_id[value]['status'].upper()} · "
+                                f"{by_id[value]['prompt'][:55]}"
+                            ),
+                        )
+                        selected = by_id[selected_id]
+                        try:
+                            detail = get(f"/v1/requests/{selected_id}", api_key)
+                            st.write(f"**Status:** {detail['status']}")
+                            st.write(f"**Prompt:** {selected['prompt']}")
+                            if detail["result"]:
+                                st.write(f"**Response:** {detail['result']['content']}")
+                            elif detail["error"]:
+                                st.error(detail["error"]["message"])
+                            else:
+                                st.caption("The request is queued or running; details refresh automatically.")
+                            st.caption(
+                                f"Request {detail['id']} · model {detail['model']} · "
+                                f"attempts {detail['attempts']} · conversation {detail['conversation_id'] or '—'}"
+                            )
+                            if detail["conversation_id"] and st.button(
+                                "Continue this conversation", key="continue_conversation"
+                            ):
+                                st.session_state["playground_conversation"] = detail["conversation_id"]
+                                st.session_state["navigation_page"] = "Playground"
+                                st.rerun()
+                        except httpx.HTTPStatusError as exc:
+                            st.error(api_error(exc.response))
+                    if history_page.get("next_before"):
+                        if st.button("Older requests", key="older_requests"):
+                            st.session_state["history_before"] = history_page["next_before"]
+                            st.rerun()
+                    elif cursor:
+                        if st.button("Back to newest", key="newest_requests"):
+                            st.session_state.pop("history_before", None)
+                            st.rerun()
+                except httpx.HTTPStatusError as exc:
+                    st.error(api_error(exc.response))
+                except (httpx.HTTPError, ValueError, KeyError):
+                    st.error("History is unavailable. Check the key and service, then retry.")
 
         with activity, st.container(border=True):
             st.subheader("Recent activity")

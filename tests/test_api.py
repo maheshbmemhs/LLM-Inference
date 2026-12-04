@@ -175,3 +175,156 @@ async def test_anonymous_inference_cannot_be_cancelled_by_id(setup):
 
     g.registry['replicas'] = [replica(next(iter(g.models.values())))]
     assert (await pending).status_code == 200
+
+
+async def test_chat_completions_conversation_and_history(setup):
+    _, client, body = setup
+    user = await create_test_user(client, "Chat user")
+    headers = auth_headers(user["api_key"])
+    model = body["model"]
+
+    first = await client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": "Remember the word pelican."}],
+            "max_tokens": 2,
+            "ignore_eos": True,
+            "stream": True,
+        },
+    )
+    assert first.status_code == 200
+    request_id = first.headers["x-request-id"]
+    conversation_id = first.headers["x-conversation-id"]
+    assert f'"id": "{request_id}"' in first.text
+    assert f'"conversation_id": "{conversation_id}"' in first.text
+    assert "data: [DONE]" in first.text
+    content_chunks = [
+        json.loads(line[6:])
+        for line in first.text.splitlines()
+        if line.startswith("data: {") and '"choices"' in line
+    ]
+    assert len(content_chunks) == 3
+    assert [chunk["choices"][0]["finish_reason"] for chunk in content_chunks] == [None, None, "length"]
+
+    record = (await client.get(f"/v1/requests/{request_id}", headers=headers)).json()
+    assert record["status"] == "completed"
+    assert record["result"]["output_tokens"] == 2
+    history = (await client.get("/v1/history", headers=headers)).json()
+    assert history["items"][0]["id"] == request_id
+    assert history["items"][0]["prompt"] == "Remember the word pelican."
+    assert history["items"][0]["result"] == record["result"]["content"]
+
+    second = await client.post(
+        "/v1/chat/completions",
+        headers=headers,
+        json={
+            "model": model,
+            "messages": [{"role": "user", "content": "What was the word?"}],
+            "conversation_id": conversation_id,
+            "max_tokens": 2,
+            "stream": False,
+        },
+    )
+    assert second.status_code == 200
+    assert second.headers["x-conversation-id"] == conversation_id
+    assert second.json()["object"] == "chat.completion"
+
+    turns = (await client.get(f"/v1/conversations/{conversation_id}", headers=headers)).json()["turns"]
+    assert len(turns) == 2
+    assert [turn["status"] for turn in turns] == ["completed", "completed"]
+    assert [turn["user_message"] for turn in turns] == [
+        "Remember the word pelican.",
+        "What was the word?",
+    ]
+
+
+async def test_contract_models_and_anonymous_conversation_auth(setup):
+    _, client, body = setup
+    models = (await client.get("/v1/models")).json()
+    assert models["object"] == "list"
+    assert models["data"] == [
+        {"id": body["model"], "object": "model", "owned_by": "inference"}
+    ]
+    response = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": body["model"],
+            "messages": [{"role": "user", "content": "hello"}],
+            "conversation_id": "not-owned",
+        },
+    )
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"
+    unknown = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "not-a-model",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+    assert unknown.status_code == 404
+    assert unknown.json()["error"]["code"] == "model_not_found"
+
+
+async def test_anonymous_chat_is_not_persisted_or_exposed(setup):
+    _, client, body = setup
+    response = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": body["model"],
+            "messages": [{"role": "user", "content": "private anonymous prompt"}],
+            "max_tokens": 2,
+            "stream": True,
+        },
+    )
+    assert response.status_code == 200
+    request_id = response.headers["x-request-id"]
+    assert "x-conversation-id" not in response.headers
+
+    user = await create_test_user(client, "Reader")
+    headers = auth_headers(user["api_key"])
+    hidden = await client.get(f"/v1/requests/{request_id}", headers=headers)
+    history = await client.get("/v1/history", headers=headers)
+    assert hidden.status_code == 404
+    assert hidden.content == b'{"error":{"code":"not_found","message":"Request not found"}}'
+    assert request_id not in {item["id"] for item in history.json()["items"]}
+
+
+async def test_chat_acceptance_is_persisted_before_worker_assignment(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Queued user")
+    request_id = "queued-request-123"
+    g.registry["replicas"] = []
+    g.queue_timeout = 0.15
+    pending = asyncio.create_task(
+        client.post(
+            "/v1/chat/completions",
+            headers={
+                **auth_headers(user["api_key"]),
+                "X-Request-ID": request_id,
+            },
+            json={
+                "model": body["model"],
+                "messages": [{"role": "user", "content": "wait for a worker"}],
+                "max_tokens": 2,
+                "stream": True,
+            },
+        )
+    )
+    for _ in range(20):
+        record = await g.db.get_owned_request(request_id, user["user_id"])
+        if record is not None:
+            break
+        await asyncio.sleep(0.005)
+    assert record is not None
+    assert record.status == "queued"
+
+    response = await pending
+    assert response.status_code == 200
+    assert response.headers["x-request-id"] == request_id
+    assert '"error"' in response.text
+    assert "data: [DONE]" not in response.text
+    detail = await client.get(f"/v1/requests/{request_id}", headers=auth_headers(user["api_key"]))
+    assert detail.json()["status"] == "failed"

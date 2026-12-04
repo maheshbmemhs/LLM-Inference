@@ -15,6 +15,7 @@ class Job:
     arrival: float = field(compare=False)
     assigned: asyncio.Future = field(compare=False)
     cancelled: bool = field(default=False, compare=False)
+    reserved: bool = field(default=False, compare=False)
 
 
 class EDFScheduler:
@@ -38,6 +39,7 @@ class EDFScheduler:
                 replica, selected, predictions, reason = route
                 # Reserve before considering the next EDF job in this pass.
                 g.reservations[replica["id"]] += 1
+                job.reserved = True
                 g.live[job.id].update(status="executing", candidates=predictions,
                                       selected=selected, reason=reason)
                 job.assigned.set_result((replica, selected))
