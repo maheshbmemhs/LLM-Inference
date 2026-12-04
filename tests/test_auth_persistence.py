@@ -6,12 +6,29 @@ import httpx
 import pytest
 
 from inference.gateway import Gateway, app
-from inference.persistence import ApiKey, InferenceRequestRecord, api_key_hash
+from inference.persistence import ApiKey, InferenceRequestRecord, api_key_hash, database_url
 from sqlalchemy import select
+
+
+def test_database_url_uses_configured_shared_backend(monkeypatch, tmp_path):
+    configured_url = "postgresql+asyncpg://test-user@state:5432/inference"
+    monkeypatch.setenv("INFERENCE_DATABASE_URL", configured_url)
+    monkeypatch.setenv("INFERENCE_DB_PATH", str(tmp_path / "unused.db"))
+
+    assert database_url() == configured_url
+
+
+def test_database_url_defaults_to_local_sqlite(monkeypatch, tmp_path):
+    monkeypatch.delenv("INFERENCE_DATABASE_URL", raising=False)
+    path = tmp_path / "inference.db"
+    monkeypatch.setenv("INFERENCE_DB_PATH", str(path))
+
+    assert database_url() == f"sqlite+aiosqlite:///{path}"
 
 
 @pytest.fixture
 async def auth_setup(tmp_path, monkeypatch):
+    monkeypatch.delenv("INFERENCE_DATABASE_URL", raising=False)
     monkeypatch.setenv("INFERENCE_DB_PATH", str(tmp_path / "inference.db"))
     monkeypatch.setenv("GATEWAY_ADMIN_API_KEY", "test-admin-key")
     g = Gateway()

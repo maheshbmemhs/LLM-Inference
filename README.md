@@ -68,9 +68,9 @@ curl -N http://127.0.0.1:8000/v1/infer \
 - `POST /v1/requests/{id}/cancel`: authenticated owner-only cancellation for active requests. Anonymous requests cannot be cancelled by request ID.
 - `/metrics`: Prometheus metrics on gateway, controller, and workers.
 
-### Local API authentication and SQLite
+### API authentication and state storage
 
-The gateway keeps authenticated users, hashed API keys, and owned inference requests in a local SQLite database. By default the database is `data/inference.db` and persists across gateway restarts. Configure a different path with `INFERENCE_DB_PATH`; configure the local admin credential with `GATEWAY_ADMIN_API_KEY`. The admin key must be supplied by the deployment and is never returned by the API.
+The local development default stores authenticated users, hashed API keys, and owned inference requests in SQLite at `data/inference.db`; `INFERENCE_DB_PATH` changes that path. For a multi-gateway deployment, set `INFERENCE_DATABASE_URL` to a shared SQLAlchemy async URL such as `postgresql+asyncpg://...`; the `asyncpg` driver is included. This enables the persistence layer to use a shared database, but the Docker deployment, database lifecycle, and cross-gateway/fault acceptance checks are not yet implemented or validated. A local SQLite file is not shared multi-gateway state. Configure the admin credential with `GATEWAY_ADMIN_API_KEY`; the deployment must supply it and the API never returns it except for newly generated user keys.
 
 Install the project dependencies, then run migrations before starting the gateway (from the repository root):
 

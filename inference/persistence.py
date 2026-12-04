@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, select, update
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -25,6 +26,9 @@ def database_path():
 
 
 def database_url():
+    configured_url = os.getenv("INFERENCE_DATABASE_URL")
+    if configured_url:
+        return configured_url
     return f"sqlite+aiosqlite:///{database_path()}"
 
 
@@ -101,9 +105,11 @@ class ConversationTurn(Base):
 
 class Database:
     def __init__(self):
-        path = database_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.engine = create_async_engine(database_url())
+        url = database_url()
+        parsed_url = make_url(url)
+        if parsed_url.get_backend_name() == "sqlite" and parsed_url.database not in (None, ":memory:"):
+            Path(parsed_url.database).expanduser().parent.mkdir(parents=True, exist_ok=True)
+        self.engine = create_async_engine(url)
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def create_schema(self):
