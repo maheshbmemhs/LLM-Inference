@@ -32,3 +32,19 @@ async def test_registry_readiness_and_reactive_scale_up_work_together(monkeypatc
         assert any(event['kind'] == 'allocation' for event in controller.events)
     finally:
         await controller.client.aclose()
+
+
+async def test_failed_worker_poll_immediately_removes_readiness(monkeypatch):
+    monkeypatch.setenv('MODEL_CATALOG', 'config/models-simulation.json')
+    controller = Controller()
+    await controller.client.aclose()
+    controller.client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(503)))
+    controller.registry.client = controller.client
+    replica = {'id': 'worker-1', 'model': 'model', 'endpoint': 'http://worker',
+               'state': 'ready', 'heartbeat': time.time(), 'created_at': time.time()}
+    try:
+        await controller.registry.poll(replica)
+        assert replica['state'] == 'pending'
+    finally:
+        await controller.client.aclose()

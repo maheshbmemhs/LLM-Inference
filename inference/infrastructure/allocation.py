@@ -26,6 +26,8 @@ class LocalAllocation:
                    "endpoint": endpoint, "node": socket.gethostname() if os.getenv("INFERENCE_MODE", "gpu") == "gpu" else f"sim-node-{index // 2 + 1}", "profile": model["profiles"][0],
                    "state": "pending", "active": 0, "queue_ms": 0, "heartbeat": 0,
                    "created_at": time.time(), "checkpoint": True}
+        if os.getenv("SUT_COMPONENT_IDS") == "1":
+            replica["component_id"] = f"worker-{index}"
         self.assigned[replica["id"]] = replica
         return replica
 

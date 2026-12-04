@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import os
 import time
 from contextlib import asynccontextmanager
@@ -16,12 +18,19 @@ VLLM_URL = os.getenv("VLLM_URL", "http://127.0.0.1:8001")
 active = 0
 draining = False
 client = None
+cpu_engine = None
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app):
-    global client
+    global client, cpu_engine
+    if MODE not in {"cpu", "gpu", "simulation"}:
+        raise ValueError(f"Unsupported inference mode: {MODE}")
     client = httpx.AsyncClient(timeout=httpx.Timeout(300, connect=5))
+    if MODE == "cpu":
+        from .cpu import CpuEngine
+        cpu_engine = await asyncio.to_thread(CpuEngine)
     yield
     await client.aclose()
 
@@ -79,7 +88,10 @@ async def generate(request: Request):
     async def output():
         global active
         try:
-            async for event in stream_generation(body, request, client, MODE, MOONCAKE, VLLM_URL):
+            stream = cpu_engine.stream(body) if MODE == "cpu" else stream_generation(
+                body, request, client, MODE, MOONCAKE, VLLM_URL
+            )
+            async for event in stream:
                 yield event
         except (httpx.HTTPError, ValueError, RuntimeError) as exc:
             yield sse("error", {"message": "Worker inference failed", "type": type(exc).__name__})
@@ -92,3 +104,29 @@ async def generate(request: Request):
 async def metrics():
     return Response(f'inference_worker_active {active}\ninference_worker_draining {int(draining)}\n',
                     media_type="text/plain")
+
+
+@app.get("/gpu-energy")
+async def gpu_energy():
+    if MODE != "gpu" or os.getenv("HOST_GPU_INDEX") is None:
+        raise HTTPException(503, "GPU energy monitoring is not configured")
+    try:
+        import pynvml
+    except ImportError as exc:
+        logger.warning("GPU energy monitoring is unavailable: %s", exc)
+        raise HTTPException(503, "GPU energy monitoring is unavailable") from exc
+    initialized = False
+    try:
+        pynvml.nvmlInit()
+        initialized = True
+        if pynvml.nvmlDeviceGetCount() != 1:
+            raise HTTPException(503, "Worker must see exactly one GPU")
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        energy = pynvml.nvmlDeviceGetTotalEnergyConsumption(handle) / 1000
+        return {"gpu": os.environ["HOST_GPU_INDEX"], "joules": energy}
+    except pynvml.NVMLError as exc:
+        logger.warning("GPU energy counter unavailable: %s", exc)
+        raise HTTPException(503, "GPU energy counter unavailable") from exc
+    finally:
+        if initialized:
+            pynvml.nvmlShutdown()

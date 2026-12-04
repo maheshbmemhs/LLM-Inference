@@ -43,7 +43,7 @@ class Controller:
                 await self.tick()
             except Exception as exc:
                 self.event("error", f"Reconciliation failed: {type(exc).__name__}")
-            await asyncio.sleep(5)
+            await asyncio.sleep(float(os.getenv("CONTROLLER_TICK_SECONDS", "5")))
 
 
 @asynccontextmanager

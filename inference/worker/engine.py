@@ -35,6 +35,7 @@ async def stream_generation(body, request, client, mode, mooncake, vllm_url):
         payload["seed"] = body["seed"]
     if body.get("ignore_eos"):
         payload["ignore_eos"] = True
+        payload["skip_special_tokens"] = False
     if mooncake:
         payload["kv_transfer_params"] = {"skip_remote": body["prediction"]["cached_tokens"] == 0}
     finish_reason = None

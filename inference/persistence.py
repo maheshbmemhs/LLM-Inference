@@ -3,7 +3,8 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, event, select, update
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, event, select, text, update
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -105,6 +106,43 @@ class ConversationTurn(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False)
 
 
+class ConversationContext(Base):
+    __tablename__ = "conversation_contexts"
+
+    turn_id: Mapped[str] = mapped_column(ForeignKey("conversation_turns.id"), primary_key=True)
+    initial_messages: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class MetricValue(Base):
+    __tablename__ = "metric_values"
+
+    name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    value: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+HISTOGRAM_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+
+
+def metric_observation(name, value):
+    values = {f"{name}.sum": value, f"{name}.count": 1}
+    for bound in HISTOGRAM_BUCKETS:
+        if value <= bound:
+            values[f"{name}.bucket.{bound:g}"] = 1
+    return values
+
+
+async def increment_metrics(session, changes):
+    if not changes:
+        return
+    statement = insert(MetricValue).values(
+        [{"name": name, "value": value} for name, value in changes.items()]
+    )
+    await session.execute(statement.on_conflict_do_update(
+        index_elements=[MetricValue.name],
+        set_={"value": MetricValue.value + statement.excluded.value},
+    ))
+
+
 class Database:
     def __init__(self):
         url = database_url()
@@ -130,10 +168,25 @@ class Database:
     async def close(self):
         await self.engine.dispose()
 
+    async def metrics(self):
+        async with self.sessions() as session:
+            rows = await session.execute(select(MetricValue.name, MetricValue.value))
+            return dict(rows.all())
+
+    async def increment_metrics(self, changes):
+        async with self.sessions() as session:
+            async with session.begin():
+                await increment_metrics(session, changes)
+
     async def recover_interrupted_requests(self):
         now = utcnow()
         async with self.sessions() as session:
             async with session.begin():
+                await session.execute(text("BEGIN IMMEDIATE"))
+                inflight = await session.get(MetricValue, "inflight")
+                if inflight is not None and inflight.value:
+                    await increment_metrics(session, {"failed": inflight.value})
+                    inflight.value = 0
                 await session.execute(
                     update(InferenceRequestRecord)
                     .where(InferenceRequestRecord.status == "queued")

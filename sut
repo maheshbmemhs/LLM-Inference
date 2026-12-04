@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Docker operations for the contract deployment."""
+
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+PREFIX = "llm-inference-contract-" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:10]
+LABEL = "org.llm-inference.contract=1"
+INSTANCE_LABEL = "org.llm-inference.checkout=" + hashlib.sha256(str(ROOT).encode()).hexdigest()[:16]
+NETWORK = PREFIX + "-network"
+VOLUME = PREFIX + "-state"
+STATE = PREFIX + "-state-gateway"
+MODEL = "Qwen/Qwen3.5-9B"
+REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+
+
+def docker(*args):
+    try:
+        result = subprocess.run(
+            ["docker", *args], cwd=ROOT, text=True, capture_output=True, check=True
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("Docker is not installed or not on PATH") from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(exc.stderr.strip() or "Docker command failed") from exc
+    return result.stdout.strip()
+
+
+def down():
+    containers = docker("ps", "-aq", "--filter", f"label={LABEL}",
+                        "--filter", f"label={INSTANCE_LABEL}").splitlines()
+    if containers:
+        docker("rm", "-f", *containers)
+    volumes = docker("volume", "ls", "-q", "--filter", f"label={LABEL}",
+                     "--filter", f"label={INSTANCE_LABEL}").splitlines()
+    for volume in volumes:
+        if volume == VOLUME:
+            docker("volume", "rm", volume)
+    networks = docker("network", "ls", "-q", "--filter", f"label={LABEL}",
+                      "--filter", f"label={INSTANCE_LABEL}").splitlines()
+    for network in networks:
+        docker("network", "rm", network)
+
+
+def up(gpu_ids):
+    parts = gpu_ids.split(",")
+    if not parts or any(not part.isascii() or not part.isdigit() for part in parts):
+        raise ValueError("--gpu-ids must be a comma-separated list of GPU indices")
+    ids = [int(part) for part in parts]
+    if len(set(ids)) != len(ids):
+        raise ValueError("--gpu-ids cannot contain duplicate indices")
+    gpu_type = os.environ.get("SUT_GPU_TYPE")
+    image = os.environ.get("SUT_VLLM_IMAGE")
+    models_dir = os.environ.get("SUT_MODELS_DIR")
+    if not gpu_type or not image or not models_dir:
+        raise ValueError("Set SUT_GPU_TYPE, SUT_VLLM_IMAGE, and SUT_MODELS_DIR before up")
+    models_dir = Path(models_dir).expanduser().resolve()
+    checkpoint = models_dir / "Qwen--Qwen3.5-9B" / REVISION
+    marker = checkpoint / ".checkpoint-complete"
+    if not marker.is_file() or marker.read_text().strip() != REVISION:
+        raise ValueError(f"Stage the pinned model and revision marker in {checkpoint}")
+    port = int(os.environ.get("SUT_GATEWAY_PORT", "8000"))
+    if not 1 <= port <= 65535:
+        raise ValueError("SUT_GATEWAY_PORT must be between 1 and 65535")
+    if docker("ps", "-aq", "--filter", f"label={LABEL}", "--filter", f"label={INSTANCE_LABEL}"):
+        raise RuntimeError("An existing contract deployment exists; run ./sut down first")
+    if VOLUME in docker("volume", "ls", "-q", "--filter", f"name={VOLUME}").splitlines():
+        raise RuntimeError(f"Volume {VOLUME} already exists; refusing to reuse or remove it")
+
+    workers = [f"{PREFIX}-worker-{i}" for i in range(len(ids))]
+    description = {
+        "entrypoints": [f"http://127.0.0.1:{port}"],
+        "metrics_url": f"http://127.0.0.1:{port}/metrics",
+        "admin_api_key": secrets.token_urlsafe(32),
+        "model": MODEL,
+        "components": [
+            {"id": f"worker-{i}", "roles": ["worker"], "container": name, "gpus": [gpu]}
+            for i, (name, gpu) in enumerate(zip(workers, ids))
+        ] + [
+            {"id": "state-gateway-0", "roles": ["state", "gateway"], "container": STATE, "gpus": []},
+            {"id": "controller-0", "roles": ["other"], "container": PREFIX + "-controller", "gpus": []},
+        ],
+    }
+    common = [
+        "-e", "INFERENCE_MODE=gpu",
+        "-e", "MODEL_CATALOG=config/models-contract-gpu.json",
+        "-e", "MODELS_DIR=/models",
+        "-e", "HF_HOME=/tmp/huggingface",
+        "-e", "HF_HUB_OFFLINE=1",
+        "-e", f"MIN_REPLICAS_OVERRIDE={len(ids)}",
+        "-e", f"MAX_REPLICAS_OVERRIDE={len(ids)}",
+        "-e", f"GPU_PROFILE_OVERRIDE={gpu_type}",
+    ]
+    network_created = volume_created = False
+    try:
+        docker("build", "-f", "Dockerfile.sut-state", "-t", PREFIX + "-state-image", ".")
+        docker("build", "-f", "Dockerfile.sut-worker", "--build-arg", f"VLLM_IMAGE={image}",
+               "-t", PREFIX + "-worker-image", ".")
+        docker("network", "create", "--label", LABEL, "--label", INSTANCE_LABEL, NETWORK)
+        network_created = True
+        docker("volume", "create", "--label", LABEL, "--label", INSTANCE_LABEL, VOLUME)
+        volume_created = True
+        for name, gpu in zip(workers, ids):
+            docker("run", "-d", "--name", name, "--label", LABEL, "--label", INSTANCE_LABEL, "--network", NETWORK,
+                   "--restart", "unless-stopped", "--gpus", f"device={gpu}",
+                   "--mount", f"type=bind,src={models_dir},dst=/models,readonly",
+                   "-e", f"HOST_GPU_INDEX={gpu}",
+                   *common, PREFIX + "-worker-image")
+        endpoints = ",".join(f"http://{name}:8100" for name in workers)
+        docker("run", "-d", "--name", PREFIX + "-controller", "--label", LABEL, "--label", INSTANCE_LABEL,
+               "--network", NETWORK, "--restart", "unless-stopped",
+               "-e", f"WORKER_ENDPOINTS={endpoints}", "-e", "SUT_COMPONENT_IDS=1",
+               "-e", "CONTROLLER_TICK_SECONDS=1",
+               *common, PREFIX + "-state-image",
+               "uvicorn", "inference.controller:app", "--host", "0.0.0.0", "--port", "8200", "--http", "h11")
+        docker("run", "-d", "--name", STATE, "--label", LABEL, "--label", INSTANCE_LABEL, "--network", NETWORK,
+               "--restart", "unless-stopped", "-p", f"127.0.0.1:{port}:8000",
+               "--mount", f"type=volume,src={VOLUME},dst=/state",
+               "--mount", f"type=bind,src={models_dir},dst=/models,readonly",
+               "-e", "INFERENCE_DB_PATH=/state/inference.db",
+               "-e", f"GATEWAY_ADMIN_API_KEY={description['admin_api_key']}",
+               "-e", f"SUT_DESCRIPTION={json.dumps(description, separators=(',', ':'))}",
+               "-e", f"CONTROLLER_URL=http://{PREFIX}-controller:8200",
+               "-e", "SUT_GPU_METRICS=1",
+               "-e", f"SUT_GPU_IDS={','.join(str(gpu) for gpu in ids)}",
+               *common, PREFIX + "-state-image")
+    except (RuntimeError, ValueError):
+        if network_created and volume_created:
+            down()
+        elif network_created:
+            docker("network", "rm", NETWORK)
+        raise
+
+
+def describe():
+    labels = json.loads(docker("inspect", "-f", "{{json .Config.Labels}}", STATE))
+    if (labels.get("org.llm-inference.contract") != "1"
+            or INSTANCE_LABEL != "org.llm-inference.checkout=" + labels.get("org.llm-inference.checkout", "")):
+        raise RuntimeError("State container is not owned by this deployment")
+    environment = json.loads(docker("inspect", "-f", "{{json .Config.Env}}", STATE))
+    for value in environment:
+        if value.startswith("SUT_DESCRIPTION="):
+            return json.loads(value.removeprefix("SUT_DESCRIPTION="))
+    raise RuntimeError("Deployment description is missing")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    start = commands.add_parser("up")
+    start.add_argument("--gpu-ids", required=True)
+    commands.add_parser("down")
+    commands.add_parser("describe")
+    args = parser.parse_args()
+    try:
+        if args.command == "up":
+            up(args.gpu_ids)
+        elif args.command == "down":
+            down()
+        else:
+            print(json.dumps(describe()))
+    except (RuntimeError, ValueError) as exc:
+        print(f"sut: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

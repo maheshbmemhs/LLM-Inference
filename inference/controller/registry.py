@@ -30,7 +30,7 @@ class WorkerRegistry:
                 else:
                     replica["state"] = "pending"
         except (httpx.HTTPError, ValueError, KeyError):
-            if replica["state"] != "draining" and time.time() - replica["heartbeat"] > 15:
+            if replica["state"] != "draining":
                 replica["state"] = "pending"
 
     async def reconcile(self):

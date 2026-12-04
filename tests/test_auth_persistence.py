@@ -4,9 +4,11 @@ import time
 
 import httpx
 import pytest
+from alembic import command
+from alembic.config import Config
 
 from inference.gateway import Gateway, app
-from inference.persistence import ApiKey, InferenceRequestRecord, api_key_hash, database_url
+from inference.persistence import ApiKey, Conversation, Database, InferenceRequestRecord, api_key_hash, database_url
 from sqlalchemy import select
 
 
@@ -27,6 +29,21 @@ def test_database_url_defaults_to_local_sqlite(monkeypatch, tmp_path):
     assert database_url() == f"sqlite+aiosqlite:///{path}"
 
 
+async def test_existing_database_gains_new_tables_without_losing_data(monkeypatch, tmp_path):
+    monkeypatch.delenv("INFERENCE_DATABASE_URL", raising=False)
+    monkeypatch.setenv("INFERENCE_DB_PATH", str(tmp_path / "existing.db"))
+    config = Config("alembic.ini")
+    command.upgrade(config, "0001_local_user_inference")
+    database = Database()
+    try:
+        await database.create_schema()
+        await database.increment_metrics({"completed": 1})
+        command.upgrade(config, "head")
+        assert (await database.metrics())["completed"] == 1
+    finally:
+        await database.close()
+
+
 @pytest.fixture
 async def auth_setup(tmp_path, monkeypatch):
     monkeypatch.delenv("INFERENCE_DATABASE_URL", raising=False)
@@ -43,6 +60,8 @@ async def auth_setup(tmp_path, monkeypatch):
     }]
 
     async def worker(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ready": True})
         body = json.loads(request.content)
         events = "".join(
             "event: token\ndata: " + json.dumps({"text": f"token{i} ", "tokens": 1}) + "\n\n"
@@ -142,6 +161,61 @@ async def test_anonymous_inference_is_never_stored_or_retrievable(auth_setup):
     async with g.db.sessions() as session:
         records = await session.execute(select(InferenceRequestRecord))
         assert records.scalars().all() == []
+
+
+async def test_metrics_survive_restart_and_include_anonymous_requests(auth_setup):
+    g, client, body = auth_setup
+    assert (await client.post("/v1/infer", json=body)).status_code == 200
+    assert (await client.post(
+        "/v1/infer", json=body, headers={"Authorization": "Bearer invalid"}
+    )).status_code == 401
+    before = (await client.get("/metrics")).text
+    assert 'llm_requests_total{outcome="completed"} 1\n' in before
+    assert 'llm_requests_total{outcome="rejected"} 1\n' in before
+    assert "llm_output_tokens_total 2\n" in before
+    assert "llm_ttft_seconds_count 1\n" in before
+    assert "llm_e2e_latency_seconds_count 1\n" in before
+    async with g.db.sessions() as session:
+        assert (await session.execute(select(InferenceRequestRecord))).scalars().all() == []
+
+    restarted = Gateway()
+    try:
+        await restarted.db.recover_interrupted_requests()
+        app.state.gateway = restarted
+        after = (await client.get("/metrics")).text
+        for line in before.splitlines():
+            if line.startswith(("llm_requests_total", "llm_input_tokens_total", "llm_output_tokens_total",
+                                "llm_ttft_seconds_", "llm_e2e_latency_seconds_")):
+                assert line in after.splitlines()
+    finally:
+        app.state.gateway = g
+        await restarted.db.close()
+
+
+async def test_rejected_oversized_chat_does_not_create_conversation(auth_setup):
+    g, client, body = auth_setup
+    user = (await create_user(client)).json()
+    response = await client.post("/v1/chat/completions", headers={
+        "Authorization": f"Bearer {user['api_key']}",
+    }, json={
+        "model": body["model"],
+        "messages": [{"role": "user", "content": "x" * 100000}],
+    })
+    assert response.status_code == 400
+    async with g.db.sessions() as session:
+        assert (await session.execute(select(Conversation))).scalars().all() == []
+
+
+async def test_metric_updates_and_recovery_are_atomic(auth_setup):
+    g, _, _ = auth_setup
+    await asyncio.gather(*(g.db.increment_metrics({"rejected": 1}) for _ in range(20)))
+    await g.db.increment_metrics({"inflight": 2})
+    await g.db.recover_interrupted_requests()
+    await g.db.recover_interrupted_requests()
+    values = await g.db.metrics()
+    assert values["rejected"] == 20
+    assert values["failed"] == 2
+    assert values["inflight"] == 0
 
 
 async def test_revocation_and_cross_user_request_isolation(auth_setup):

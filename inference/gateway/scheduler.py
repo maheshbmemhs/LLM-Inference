@@ -16,6 +16,7 @@ class Job:
     assigned: asyncio.Future = field(compare=False)
     cancelled: bool = field(default=False, compare=False)
     reserved: bool = field(default=False, compare=False)
+    worker_failed: bool = field(default=False, compare=False)
 
 
 class EDFScheduler:

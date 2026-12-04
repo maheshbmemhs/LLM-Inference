@@ -99,3 +99,52 @@ def test_openai_stream_completion_does_not_render_as_routing_trace():
         assert not app.exception
         assert app.session_state['run']['status'] == 'completed'
         assert any('answer' in value.value for value in app.text)
+
+
+def test_history_continues_conversation_outside_first_page():
+    def get_with_history(url, **kwargs):
+        request = httpx.Request("GET", url)
+        if url.endswith("/v1/history"):
+            if kwargs.get("params", {}).get("limit") == 50:
+                return httpx.Response(200, json={"items": [], "next_before": None}, request=request)
+            return httpx.Response(200, json={"items": [{
+                "id": "request-1", "status": "completed", "prompt": "hello",
+                "conversation_id": "conversation-1",
+            }], "next_before": None}, request=request)
+        if url.endswith("/v1/requests/request-1"):
+            return httpx.Response(200, json={
+                "id": "request-1", "status": "completed", "result": {"content": "answer"},
+                "error": None, "model": "model", "attempts": 1, "conversation_id": "conversation-1",
+            }, request=request)
+        if url.endswith("/v1/conversations/conversation-1"):
+            return httpx.Response(200, json={"id": "conversation-1", "turns": []}, request=request)
+        return fake_get(url, **kwargs)
+
+    with patch("httpx.get", side_effect=get_with_history):
+        app = AppTest.from_file("ui/app.py", default_timeout=10).run()
+        next(field for field in app.text_input if field.label == "User API key").set_value("test-key").run()
+        next(button for button in app.button if button.label == "Continue this conversation").click().run()
+        assert not app.exception
+        assert app.radio[0].value == "Playground"
+        assert next(box for box in app.selectbox if box.label == "Conversation").value == "conversation-1"
+
+
+def test_unavailable_gateway_produces_ui_error(monkeypatch):
+    import socket
+    import time
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    monkeypatch.setenv("GATEWAY_URL", f"http://127.0.0.1:{port}")
+    with patch("httpx.get", side_effect=fake_get):
+        app = AppTest.from_file("ui/app.py", default_timeout=10).run()
+        app.radio[0].set_value("Playground").run()
+        next(button for button in app.button if "Run inference" in button.label).click().run()
+        deadline = time.monotonic() + 5
+        while app.session_state["run"]["status"] != "failed" and time.monotonic() < deadline:
+            time.sleep(.05)
+            app.run()
+        assert not app.exception
+        assert app.session_state["run"]["status"] == "failed"
+        assert app.error

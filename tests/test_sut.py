@@ -1,0 +1,80 @@
+import importlib.machinery
+import importlib.util
+import json
+
+import pytest
+
+
+@pytest.fixture
+def sut():
+    loader = importlib.machinery.SourceFileLoader("contract_sut", "sut")
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def test_sut_creates_single_sqlite_owner_and_requested_gpu_workers(sut, monkeypatch, tmp_path):
+    checkpoint = tmp_path / "Qwen--Qwen3.5-9B" / sut.REVISION
+    checkpoint.mkdir(parents=True)
+    (checkpoint / ".checkpoint-complete").write_text(sut.REVISION)
+    monkeypatch.setenv("SUT_MODELS_DIR", str(tmp_path))
+    monkeypatch.setenv("SUT_GPU_TYPE", "chosen-gpu")
+    monkeypatch.setenv("SUT_VLLM_IMAGE", "vllm/example:version")
+    calls = []
+
+    def docker(*args):
+        calls.append(args)
+        return ""
+
+    monkeypatch.setattr(sut, "docker", docker)
+    sut.up("3,7")
+    runs = [call for call in calls if call[0] == "run"]
+    workers = [call for call in runs if "--gpus" in call]
+    assert len(workers) == 2
+    assert {call[call.index("--gpus") + 1] for call in workers} == {"device=3", "device=7"}
+    assert all("unless-stopped" in call for call in runs)
+    state = next(call for call in runs if sut.STATE in call)
+    assert f"type=volume,src={sut.VOLUME},dst=/state" in state
+    assert "SUT_GPU_IDS=3,7" in state
+    descriptions = [part for part in state if part.startswith("SUT_DESCRIPTION=")]
+    description = json.loads(descriptions[0].removeprefix("SUT_DESCRIPTION="))
+    assert description["model"] == sut.MODEL
+    assert [component["gpus"] for component in description["components"][:2]] == [[3], [7]]
+    assert description["components"][2]["roles"] == ["state", "gateway"]
+
+
+def test_sut_refuses_duplicate_gpus_and_existing_volume(sut, monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="duplicate"):
+        sut.up("1,1")
+    checkpoint = tmp_path / "Qwen--Qwen3.5-9B" / sut.REVISION
+    checkpoint.mkdir(parents=True)
+    (checkpoint / ".checkpoint-complete").write_text(sut.REVISION)
+    monkeypatch.setenv("SUT_MODELS_DIR", str(tmp_path))
+    monkeypatch.setenv("SUT_GPU_TYPE", "chosen-gpu")
+    monkeypatch.setenv("SUT_VLLM_IMAGE", "vllm/example:version")
+    monkeypatch.setattr(sut, "docker", lambda *args: sut.VOLUME if args[:2] == ("volume", "ls") else "")
+    with pytest.raises(RuntimeError, match="refusing to reuse"):
+        sut.up("0")
+
+
+def test_sut_down_only_selects_owned_resources(sut, monkeypatch):
+    calls = []
+
+    def docker(*args):
+        calls.append(args)
+        if args[:2] == ("volume", "ls"):
+            return sut.VOLUME
+        if args[:2] == ("network", "ls"):
+            return "owned-network-id"
+        if args[0] == "ps":
+            return "owned-container-id"
+        return ""
+
+    monkeypatch.setattr(sut, "docker", docker)
+    sut.down()
+    selections = [call for call in calls if call[0] == "ps" or call[:2] in {
+        ("volume", "ls"), ("network", "ls")
+    }]
+    assert all(f"label={sut.INSTANCE_LABEL}" in call for call in selections)
+    assert ("volume", "rm", sut.VOLUME) in calls

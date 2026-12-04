@@ -34,6 +34,8 @@ async def setup(tmp_path, monkeypatch):
     model = next(iter(g.models.values()))
     g.registry["replicas"] = [replica(model)]
     async def worker(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ready": True})
         body = json.loads(request.content)
         text = ''.join('event: token\ndata: '+json.dumps({"text":"test ","tokens":1})+'\n\n' for _ in range(body["max_tokens"]))
         return httpx.Response(200, text=text+'event: end\ndata: {}\n\n')
@@ -95,6 +97,42 @@ async def test_validation_and_unavailable_worker(setup):
     g.queue_timeout=.03
     assert (await client.post('/v1/infer',json=body)).status_code==503
     assert not g.live
+
+
+async def test_health_rejects_missing_configured_worker_and_stale_controller(setup):
+    g, client, body = setup
+    assert (await client.get("/health")).status_code == 200
+    g.models[body["model"]]["min_replicas"] = 2
+    assert (await client.get("/health")).status_code == 503
+    g.models[body["model"]]["min_replicas"] = 1
+    g.registry_error = "Controller unavailable"
+    assert (await client.get("/health")).status_code == 503
+
+
+async def test_system_gpu_metrics_include_real_worker_samples(setup, monkeypatch):
+    g, client, _body = setup
+    monkeypatch.setenv("SUT_GPU_METRICS", "1")
+    g.registry["replicas"][0]["component_id"] = "worker-0"
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"gpu": "3", "joules": 123.5})
+    ))
+    metrics = await client.get("/metrics")
+    assert 'llm_worker_up{component="worker-0"} 1' in metrics.text
+    assert 'llm_gpu_energy_joules_total{gpu="3"} 123.5' in metrics.text
+
+
+async def test_unavailable_gpu_energy_is_reported_as_nan(setup, monkeypatch):
+    g, client, _body = setup
+    monkeypatch.setenv("SUT_GPU_METRICS", "1")
+    monkeypatch.setenv("SUT_GPU_IDS", "3,7")
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _request: httpx.Response(503)
+    ))
+    metrics = (await client.get("/metrics")).text
+    assert 'llm_gpu_energy_joules_total{gpu="3"} NaN' in metrics
+    assert 'llm_gpu_energy_joules_total{gpu="7"} NaN' in metrics
 
 
 async def test_unknown_route_and_method_use_contract_error_envelope(setup):
@@ -215,8 +253,9 @@ async def test_chat_completions_conversation_and_history(setup):
         for line in first.text.splitlines()
         if line.startswith("data: {") and '"choices"' in line
     ]
-    assert len(content_chunks) == 3
-    assert [chunk["choices"][0]["finish_reason"] for chunk in content_chunks] == [None, None, "length"]
+    assert len(content_chunks) == 2
+    assert [chunk["choices"][0]["finish_reason"] for chunk in content_chunks] == [None, "length"]
+    assert content_chunks[-1]["choices"][0]["delta"]["content"] == "test "
 
     record = (await client.get(f"/v1/requests/{request_id}", headers=headers)).json()
     assert record["status"] == "completed"
@@ -248,6 +287,45 @@ async def test_chat_completions_conversation_and_history(setup):
         "Remember the word pelican.",
         "What was the word?",
     ]
+
+
+async def test_conversation_retains_initial_multi_message_context(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Context user")
+    seen = []
+
+    async def worker(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ready": True})
+        seen.append(json.loads(request.content)["prompt"])
+        return httpx.Response(200, text=(
+            'event: token\ndata: {"text": "answer", "tokens": 1}\n\n'
+            'event: end\ndata: {"finish_reason": "stop"}\n\n'
+        ))
+
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(worker))
+    headers = auth_headers(user["api_key"])
+    first = await client.post("/v1/chat/completions", headers=headers, json={
+        "model": body["model"], "max_tokens": 1, "messages": [
+            {"role": "system", "content": "Use a secret context."},
+            {"role": "user", "content": "Earlier question"},
+            {"role": "assistant", "content": "Earlier answer"},
+            {"role": "user", "content": "Current question"},
+        ],
+    })
+    assert first.status_code == 200
+    second = await client.post("/v1/chat/completions", headers=headers, json={
+        "model": body["model"], "max_tokens": 1,
+        "conversation_id": first.headers["x-conversation-id"],
+        "messages": [{"role": "user", "content": "Next question"}],
+    })
+    assert second.status_code == 200
+    assert seen[1] == (
+        "system: Use a secret context.\nuser: Earlier question\n"
+        "assistant: Earlier answer\nuser: Current question\n"
+        "assistant: answer\nuser: Next question"
+    )
 
 
 async def test_contract_models_and_anonymous_conversation_auth(setup):
@@ -294,7 +372,9 @@ async def test_concurrent_conversation_turns_admit_only_one(setup):
     first = await client.post("/v1/chat/completions", headers=headers, json=chat)
     conversation_id = first.headers["x-conversation-id"]
 
-    async def slow_worker(_request):
+    async def slow_worker(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ready": True})
         await asyncio.sleep(.2)
         return httpx.Response(200, text=(
             'event: token\ndata: {"text": "test ", "tokens": 1}\n\n'
@@ -339,11 +419,27 @@ async def test_anonymous_chat_is_not_persisted_or_exposed(setup):
     assert request_id not in {item["id"] for item in history.json()["items"]}
 
 
+async def test_history_foreign_and_missing_cursors_are_identical(setup):
+    _, client, body = setup
+    owner = await create_test_user(client, "Owner")
+    other = await create_test_user(client, "Other")
+    response = await client.post("/v1/chat/completions", headers=auth_headers(owner["api_key"]), json={
+        "model": body["model"],
+        "messages": [{"role": "user", "content": "private"}],
+        "max_tokens": 2,
+    })
+    headers = auth_headers(other["api_key"])
+    foreign = await client.get("/v1/history", headers=headers, params={"before": response.headers["x-request-id"]})
+    missing = await client.get("/v1/history", headers=headers, params={"before": "not-a-real-id"})
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.content == missing.content
+
+
 async def test_chat_acceptance_is_persisted_before_worker_assignment(setup):
     g, client, body = setup
     user = await create_test_user(client, "Queued user")
     request_id = "queued-request-123"
-    g.registry["replicas"] = []
+    g.reservations["r1"] = g.models[body["model"]]["safe_concurrency"]
     g.queue_timeout = 0.15
     pending = asyncio.create_task(
         client.post(
@@ -377,7 +473,94 @@ async def test_chat_acceptance_is_persisted_before_worker_assignment(setup):
     assert detail.json()["status"] == "failed"
 
 
-async def test_chat_worker_truncation_is_failed_not_completed(setup):
+async def test_non_streaming_headers_arrive_while_generation_is_blocked(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Non-streaming user")
+    release = asyncio.Event()
+    headers_sent = asyncio.Event()
+    received = []
+
+    async def worker(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ready": True})
+        await release.wait()
+        return httpx.Response(200, text=(
+            'event: token\ndata: {"text": "answer", "tokens": 1}\n\n'
+            'event: end\ndata: {"finish_reason": "stop"}\n\n'
+        ))
+
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(worker))
+    payload = json.dumps({
+        "model": body["model"],
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 1,
+        "stream": False,
+    }).encode()
+    sent_request = False
+
+    async def receive():
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await asyncio.Future()
+
+    async def send(message):
+        received.append(message)
+        if message["type"] == "http.response.start":
+            headers_sent.set()
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions", "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"authorization", f"Bearer {user['api_key']}".encode()),
+        ],
+        "client": ("127.0.0.1", 1), "server": ("test", 80),
+    }
+    task = asyncio.create_task(app(scope, receive, send))
+    try:
+        await asyncio.wait_for(headers_sent.wait(), timeout=2)
+        start = next(message for message in received if message["type"] == "http.response.start")
+        request_id = dict(start["headers"])[b"x-request-id"].decode()
+        assert start["status"] == 200
+        assert await g.db.get_owned_request(request_id, user["user_id"]) is not None
+        assert not any(message["type"] == "http.response.body" for message in received)
+        release.set()
+        await asyncio.wait_for(task, timeout=2)
+        result = b"".join(message.get("body", b"") for message in received if message["type"] == "http.response.body")
+        assert json.loads(result)["choices"][0]["message"]["content"] == "answer"
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+
+async def test_chat_rejects_when_registered_worker_is_unavailable(setup):
+    g, client, body = setup
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _request: httpx.Response(503)
+    ))
+    response = await client.post("/v1/chat/completions", json={
+        "model": body["model"],
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+    })
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "unavailable"
+    assert "x-request-id" not in response.headers
+    assert not g.live
+    assert 'llm_requests_total{outcome="rejected"} 1\n' in (await client.get("/metrics")).text
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_chat_worker_truncation_is_failed_not_completed(setup, stream):
     g, client, body = setup
     user = await create_test_user(client, "Truncated stream user")
     await g.client.aclose()
@@ -388,7 +571,7 @@ async def test_chat_worker_truncation_is_failed_not_completed(setup):
     response = await client.post("/v1/chat/completions", headers=headers, json={
         "model": body["model"],
         "messages": [{"role": "user", "content": "hello"}],
-        "stream": True,
+        "stream": stream,
         "max_tokens": 2,
     })
     assert response.status_code == 200
@@ -397,3 +580,62 @@ async def test_chat_worker_truncation_is_failed_not_completed(setup):
     detail = await client.get(f"/v1/requests/{response.headers['x-request-id']}", headers=headers)
     assert detail.json()["status"] == "failed"
     assert detail.json()["result"] is None
+    assert 'llm_requests_total{outcome="failed"} 1\n' in (await client.get("/metrics")).text
+
+
+async def test_chat_worker_can_stop_without_visible_content(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Empty completion")
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _request: httpx.Response(200, text=(
+            'event: usage\ndata: {"completion_tokens": 1}\n\n'
+            'event: end\ndata: {"finish_reason": "stop"}\n\n'
+        ))
+    ))
+    headers = auth_headers(user["api_key"])
+    response = await client.post("/v1/chat/completions", headers=headers, json={
+        "model": body["model"],
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+        "max_tokens": 2,
+    })
+    assert "data: [DONE]" in response.text
+    detail = await client.get(f"/v1/requests/{response.headers['x-request-id']}", headers=headers)
+    assert detail.json()["status"] == "completed"
+    assert detail.json()["result"]["content"] == ""
+    assert detail.json()["result"]["finish_reason"] == "stop"
+
+
+async def test_worker_health_failure_terminates_stalled_request(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Worker failure")
+
+    class StalledStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'event: token\ndata: {"text": "partial", "tokens": 1}\n\n'
+            await asyncio.sleep(30)
+
+    health_checks = 0
+
+    def worker(request):
+        nonlocal health_checks
+        if request.url.path == "/health":
+            health_checks += 1
+            return httpx.Response(200 if health_checks == 1 else 503)
+        return httpx.Response(200, stream=StalledStream())
+
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(worker))
+    headers = auth_headers(user["api_key"])
+    response = await asyncio.wait_for(client.post("/v1/chat/completions", headers=headers, json={
+        "model": body["model"],
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+        "max_tokens": 2,
+    }), timeout=6)
+    assert '"error"' in response.text
+    assert "data: [DONE]" not in response.text
+    detail = await client.get(f"/v1/requests/{response.headers['x-request-id']}", headers=headers)
+    assert detail.json()["status"] == "failed"
+    assert detail.json()["error"]["message"] == "Worker became unavailable"

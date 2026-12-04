@@ -79,6 +79,11 @@ def milliseconds(value):
     return "—" if value is None else f"{value:.1f} ms"
 
 
+def continue_conversation(conversation_id):
+    st.session_state["playground_conversation"] = conversation_id
+    st.session_state["navigation_page"] = "Playground"
+
+
 def render_trace(trace, include_candidates=True):
     st.subheader("Routing decision")
     st.caption(f"Request {trace['id'][:12]} · {trace['status']}")
@@ -230,6 +235,10 @@ if page == "Playground":
                 conversations = list(dict.fromkeys(
                     item["conversation_id"] for item in history if item.get("conversation_id")
                 ))
+                selected_conversation = st.session_state.get("playground_conversation")
+                if selected_conversation and selected_conversation not in conversations:
+                    get(f"/v1/conversations/{selected_conversation}", api_key)
+                    conversations.append(selected_conversation)
             except httpx.HTTPStatusError as exc:
                 st.error(api_error(exc.response))
                 conversations = []
@@ -428,12 +437,11 @@ else:
                                 f"Request {detail['id']} · model {detail['model']} · "
                                 f"attempts {detail['attempts']} · conversation {detail['conversation_id'] or '—'}"
                             )
-                            if detail["conversation_id"] and st.button(
-                                "Continue this conversation", key="continue_conversation"
-                            ):
-                                st.session_state["playground_conversation"] = detail["conversation_id"]
-                                st.session_state["navigation_page"] = "Playground"
-                                st.rerun()
+                            if detail["conversation_id"]:
+                                st.button(
+                                    "Continue this conversation", key="continue_conversation",
+                                    on_click=continue_conversation, args=(detail["conversation_id"],),
+                                )
                         except httpx.HTTPStatusError as exc:
                             st.error(api_error(exc.response))
                     if history_page.get("next_before"):

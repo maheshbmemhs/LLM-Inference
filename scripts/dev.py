@@ -13,16 +13,24 @@ ROOT = Path(__file__).resolve().parents[1]
 def main():
     os.chdir(ROOT)
     parser = argparse.ArgumentParser()
-    parser.add_argument('--simulation', action='store_true', help='Use synthetic workers; no GPU/model required')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--simulation', action='store_true', help='Use synthetic workers; no GPU/model required')
+    modes.add_argument('--cpu', action='store_true', help='Use the pinned Qwen3.5-2B CPU development model')
     args = parser.parse_args()
-    mode = 'simulation' if args.simulation else 'gpu'
+    mode = 'simulation' if args.simulation else 'cpu' if args.cpu else 'gpu'
     env = {**os.environ, "INFERENCE_MODE": mode, "PYTHONUNBUFFERED": "1",
            "STREAMLIT_BROWSER_GATHER_USAGE_STATS": "false"}
     env['PATH'] = str(Path(sys.executable).parent) + os.pathsep + os.environ.get('PATH', '')
-    env['MODEL_CATALOG'] = 'config/models-simulation.json' if args.simulation else 'config/models.json'
+    env['MODEL_CATALOG'] = ('config/models-simulation.json' if args.simulation else
+                            'config/models-contract-cpu.json' if args.cpu else 'config/models.json')
     env['WORKER_ENDPOINTS'] = ','.join(f'http://127.0.0.1:{p}' for p in (range(8101,8105) if args.simulation else [8101]))
     commands = []
-    if not args.simulation:
+    if args.cpu:
+        missing = [package for package in ('torch', 'transformers')
+                   if __import__('importlib.util').util.find_spec(package) is None]
+        if missing:
+            raise SystemExit('CPU dependencies missing; install config/requirements-cpu.txt in a separate environment.')
+    elif not args.simulation:
         if __import__('importlib.util').util.find_spec('vllm') is None:
             raise SystemExit('vLLM is missing. Use scripts/run_local.sh or the external GPU environment. Simulation requires --simulation.')
         commands.append([sys.executable, '-m', 'inference.vllm_entrypoint'])

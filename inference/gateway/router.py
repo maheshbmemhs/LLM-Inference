@@ -26,7 +26,7 @@ class Router:
 
         namespace = model["id"] + ":" + model["revision"]
         caches = {}
-        if g.mode == "gpu":
+        if g.mode != "simulation":
             async def lookup(replica):
                 try:
                     response = await g.client.post(replica["endpoint"] + "/cache/lookup",

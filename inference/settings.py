@@ -31,6 +31,12 @@ def catalog():
     # Optional deployment-wide hardware profile override.
     # Real multi-model deployments should set each model's own profile in the catalog.
     for model in models.values():
+        if os.getenv("MIN_REPLICAS_OVERRIDE"):
+            model["min_replicas"] = int(os.environ["MIN_REPLICAS_OVERRIDE"])
+        if os.getenv("MAX_REPLICAS_OVERRIDE"):
+            model["max_replicas"] = int(os.environ["MAX_REPLICAS_OVERRIDE"])
+        if not 0 <= model["min_replicas"] <= model["max_replicas"]:
+            raise ValueError(f"Invalid replica override for {model['id']}")
         if os.getenv("GPU_PROFILE_OVERRIDE"):
             model["profiles"] = [os.environ["GPU_PROFILE_OVERRIDE"]]
         if os.getenv("CALIBRATION_PATH"):

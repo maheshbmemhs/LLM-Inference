@@ -15,7 +15,26 @@ The RTX 3050 6GB configuration uses FP16, a 2,048-token total context, at most 5
 
 This laptop configuration is separate from the shared System Contract v0.2 target. Measured runs must use the agreed Qwen3.5-9B or Qwen3.5-27B revision, tokenizer, dtype, and cloud GPU type. The contract's Qwen3.5-2B revision is development-only; the current local Qwen2.5 catalog and synthetic simulation are not evidence of contract or GPU conformance.
 
-The selected measured model is `Qwen/Qwen3.5-9B` at revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a`; the cloud GPU model remains undecided. The measured configuration and real Qwen3.5-2B CPU backend have not yet been implemented. `MODEL_CATALOG` selects a catalog, but selecting one does not by itself establish a valid measured configuration.
+The selected measured model is `Qwen/Qwen3.5-9B` at revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a`; the cloud GPU model remains undecided. The separate `config/models-contract-gpu.json` records that choice but is not a validated deployment: the existing vLLM 0.10.2 setup predates Qwen3.5 support, and its calibration is synthetic. Do not use it for measurements.
+
+For CPU development only, `config/models-contract-cpu.json` pins `Qwen/Qwen3.5-2B` at `15852e8c16360a2fea060d615a32b45270f8a8fc`. In a separate environment install `pip install . -r config/requirements-cpu.txt`, stage that exact snapshot under `$MODELS_DIR/Qwen--Qwen3.5-2B/15852e8c16360a2fea060d615a32b45270f8a8fc` with `.checkpoint-complete` containing the revision, and run `python scripts/dev.py --cpu`. This uses a real CPU model, not simulation; it has not yet been tested with the model weights. CPU inference is not a measured benchmark. Both contract catalogs use synthetic routing estimates, not measured GPU calibration.
+
+### Contract deployment (experimental)
+
+`./sut` starts one SQLite-owning gateway/state container, one controller, and one restartable worker container per requested GPU. The database is in a Docker volume, not copied between gateways. `down` removes only resources labeled for this checkout, including its state volume; the externally staged, read-only model files are never deleted. This deployment and its recovery paths have **not** been validated with Docker or NVIDIA hardware.
+
+Before trying it, choose the agreed GPU type and a Qwen3.5-compatible, version-pinned vLLM image; use that same vLLM version for the plain-vLLM baseline. Stage the 9B snapshot at `$SUT_MODELS_DIR/Qwen--Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a` with `.checkpoint-complete` containing that revision.
+
+```bash
+export SUT_GPU_TYPE='<agreed GPU model>'
+export SUT_VLLM_IMAGE='<Qwen3.5-compatible vLLM image and exact version>'
+export SUT_MODELS_DIR='<absolute path to staged model directory>'
+./sut up --gpu-ids 0,1
+./sut describe
+./sut down
+```
+
+An existing deployment or state volume is not overwritten by `up`. Workers report actual NVML energy counters when available; unavailable GPU readings are exposed as `NaN`, not synthesized. Request counters and latency histograms are stored in SQLite and locally tested across gateway reconstruction; Docker fault recovery and system-wide hardware metrics remain unverified. The cloud GPU, hardware measurements, compatible vLLM image, and baseline still need agreement and validation.
 
 For installation on this machine, `bash scripts/setup_local_gpu.sh` creates a Python 3.12 environment and downloads the pinned model. This is a substantial download. All models, dependencies, caches, and temporary download data use the external volume:
 
