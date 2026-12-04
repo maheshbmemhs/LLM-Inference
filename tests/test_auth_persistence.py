@@ -10,12 +10,13 @@ from inference.persistence import ApiKey, InferenceRequestRecord, api_key_hash, 
 from sqlalchemy import select
 
 
-def test_database_url_uses_configured_shared_backend(monkeypatch, tmp_path):
+def test_database_url_rejects_non_sqlite_backend(monkeypatch, tmp_path):
     configured_url = "postgresql+asyncpg://test-user@state:5432/inference"
     monkeypatch.setenv("INFERENCE_DATABASE_URL", configured_url)
     monkeypatch.setenv("INFERENCE_DB_PATH", str(tmp_path / "unused.db"))
 
-    assert database_url() == configured_url
+    with pytest.raises(ValueError, match="sqlite\\+aiosqlite"):
+        database_url()
 
 
 def test_database_url_defaults_to_local_sqlite(monkeypatch, tmp_path):

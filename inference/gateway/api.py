@@ -18,8 +18,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..cache import SimulatedCache, token_ids
 from ..persistence import (
@@ -165,7 +166,7 @@ async def authenticate(request: Request, *, optional: bool = False) -> Principal
     return Principal(user_id=user_id, key_hash=api_key_hash(api_key))
 
 
-@app.exception_handler(HTTPException)
+@app.exception_handler(StarletteHTTPException)
 async def contract_http_error(request, exc):
     status_code = 400 if exc.status_code == 422 else exc.status_code
     detail = exc.detail
@@ -233,13 +234,13 @@ async def health(request: Request):
 @app.get("/v1/models")
 async def models(request: Request):
     g = request.app.state.gateway
-    return {
+    return JSONResponse({
         "object": "list",
         "data": [
             {"id": model["id"], "object": "model", "owned_by": "inference"}
             for model in g.models.values()
         ],
-    }
+    }, headers={"X-Inference-Mode": g.mode})
 
 
 def _chat_error(status_code: int, code: str, message: str) -> NoReturn:
@@ -257,6 +258,8 @@ async def chat_completions(request: Request):
 
     g = request.app.state.gateway
     model_id = body.get("model")
+    if not isinstance(model_id, str) or not model_id:
+        _chat_error(400, "invalid_request", "model must be a non-empty string")
     model = g.models.get(model_id) if isinstance(model_id, str) else None
     if model is None:
         _chat_error(404, "model_not_found", "The requested model is not available")
@@ -380,6 +383,7 @@ async def chat_completions(request: Request):
     request.state.contract_chat = True
     request.state.chat_conversation_id = conversation_id
     request.state.chat_user_message = user_message or prompt
+    request.state.chat_messages = context_messages
     request.state.chat_generation = {
         "temperature": temperature,
         "top_p": top_p,
@@ -409,7 +413,7 @@ async def chat_completions(request: Request):
     async def openai_events():
         finish_reason = "length"
         event_name = "message"
-        for raw in response.body_iterator:
+        async for raw in response.body_iterator:
             if isinstance(raw, bytes):
                 raw = raw.decode("utf-8")
             for line in raw.splitlines():
@@ -513,9 +517,13 @@ async def infer(body: InferenceRequest, request: Request):
         raise HTTPException(404, "Unknown model")
     if not body.prompt.strip():
         raise HTTPException(422, "Prompt is blank")
+    messages = (
+        request.state.chat_messages if contract_chat
+        else [{"role": "user", "content": body.prompt}]
+    )
     tokens = token_ids(body.prompt) if g.mode == "simulation" else await asyncio.to_thread(
         g.tokenizers[body.model].apply_chat_template,
-        [{"role": "user", "content": body.prompt}], tokenize=True, add_generation_prompt=True)
+        messages, tokenize=True, add_generation_prompt=True)
     if not tokens or body.max_tokens > model["max_output_tokens"] or len(tokens) + body.max_tokens > model["context_limit"]:
         raise HTTPException(422, "Prompt/output exceeds model limits or prompt is blank")
     if sum(not j.cancelled for j in g.queue) >= g.limit:
@@ -541,13 +549,15 @@ async def infer(body: InferenceRequest, request: Request):
     g.arrivals.append(time.time())
     g.counts["accepted"] += 1
     g.counts["input_tokens"] += len(tokens)
-    heapq.heappush(g.queue, job)
+    if not contract_chat:
+        heapq.heappush(g.queue, job)
     async def persist_acceptance():
         if owner_user_id is None:
             return
         try:
             async with g.db.sessions() as session:
                 async with session.begin():
+                    await session.execute(text("BEGIN IMMEDIATE"))
                     active_owner = await session.scalar(
                         select(User.id)
                         .join(ApiKey, ApiKey.user_id == User.id)
@@ -559,6 +569,15 @@ async def infer(body: InferenceRequest, request: Request):
                     )
                     if active_owner != owner_user_id:
                         raise_api_error(401, "unauthorized", "Invalid or revoked API key")
+                    if conversation_id:
+                        active_turn = await session.scalar(
+                            select(ConversationTurn.id).where(
+                                ConversationTurn.conversation_id == conversation_id,
+                                ConversationTurn.status.in_(("queued", "running")),
+                            ).limit(1)
+                        )
+                        if active_turn is not None:
+                            raise_api_error(409, "conversation_busy", "A turn in this conversation is still active")
                     session.add(InferenceRequestRecord(
                         id=rid,
                         user_id=owner_user_id,
@@ -570,6 +589,7 @@ async def infer(body: InferenceRequest, request: Request):
                         created_at=created_at,
                     ))
                     if conversation_id:
+                        await session.flush()
                         turn_index = await session.scalar(
                             select(func.count()).select_from(ConversationTurn).where(
                                 ConversationTurn.conversation_id == conversation_id
@@ -605,7 +625,9 @@ async def infer(body: InferenceRequest, request: Request):
             g.live.pop(rid, None)
             g.jobs.pop(rid, None)
             g.requests.pop(rid, None)
+            g.request_owners.pop(rid, None)
             g.counts["accepted"] -= 1
+            g.counts["input_tokens"] -= len(tokens)
             raise
         except SQLAlchemyError:
             job.cancelled = True
@@ -621,11 +643,14 @@ async def infer(body: InferenceRequest, request: Request):
             g.live.pop(rid, None)
             g.jobs.pop(rid, None)
             g.requests.pop(rid, None)
+            g.request_owners.pop(rid, None)
             g.counts["accepted"] -= 1
+            g.counts["input_tokens"] -= len(tokens)
             raise_api_error(500, "internal", "Could not persist the accepted request")
 
     if contract_chat:
         await persist_acceptance()
+        heapq.heappush(g.queue, job)
         replica = prediction = None
     else:
         # Keep the legacy endpoint's admission timeout semantics.
@@ -688,6 +713,7 @@ async def infer(body: InferenceRequest, request: Request):
             gaps = []
             usage_count = None
             worker_finish_reason = None
+            worker_finished = False
             output_text = []
             started_persisted = False
             try:
@@ -729,6 +755,7 @@ async def infer(body: InferenceRequest, request: Request):
                                 usage_count = item.get("completion_tokens")
                                 record["observed_cached_tokens"] = (item.get("prompt_tokens_details") or {}).get("cached_tokens")
                             if event == "end":
+                                worker_finished = True
                                 worker_finish_reason = item.get("finish_reason")
                             if event == "token":
                                 now = time.monotonic()
@@ -741,6 +768,8 @@ async def infer(body: InferenceRequest, request: Request):
                                 token_count += item.get("tokens") or 1
                                 output_text.append(item.get("text", ""))
                                 await events.put(sse("token", item))
+                if not worker_finished:
+                    raise RuntimeError("Worker stream ended before completion")
                 total_tokens = usage_count if usage_count is not None else token_count
                 if first is None:
                     raise RuntimeError("Worker returned no output tokens")
@@ -1010,6 +1039,7 @@ async def create_user(body: CreateUserBody, request: Request):
     async with request.app.state.gateway.db.sessions() as session:
         async with session.begin():
             session.add(User(id=user_id, name=name, created_at=now))
+            await session.flush()
             session.add(ApiKey(key_hash=api_key_hash(api_key), user_id=user_id, created_at=now))
     return {"user_id": user_id, "api_key": api_key}
 

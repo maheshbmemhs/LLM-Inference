@@ -38,10 +38,14 @@ async def stream_generation(body, request, client, mode, mooncake, vllm_url):
     if mooncake:
         payload["kv_transfer_params"] = {"skip_remote": body["prediction"]["cached_tokens"] == 0}
     finish_reason = None
+    done = False
     async with client.stream("POST", vllm_url + "/v1/completions", json=payload) as upstream:
         upstream.raise_for_status()
         async for line in upstream.aiter_lines():
-            if not line.startswith("data: ") or line == "data: [DONE]":
+            if line == "data: [DONE]":
+                done = True
+                break
+            if not line.startswith("data: "):
                 continue
             item = json.loads(line[6:])
             for choice in item.get("choices", []):
@@ -51,4 +55,6 @@ async def stream_generation(body, request, client, mode, mooncake, vllm_url):
                     yield sse("token", {"text": choice["text"], "tokens": None})
             if item.get("usage"):
                 yield sse("usage", item["usage"])
+    if not done:
+        raise RuntimeError("Model stream ended before completion")
     yield sse("end", {"cache_observations": "unknown", "finish_reason": finish_reason or "length"})

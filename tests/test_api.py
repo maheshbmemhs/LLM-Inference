@@ -97,6 +97,16 @@ async def test_validation_and_unavailable_worker(setup):
     assert not g.live
 
 
+async def test_unknown_route_and_method_use_contract_error_envelope(setup):
+    _, client, _body = setup
+    missing = await client.get("/does-not-exist")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "not_found"
+    method = await client.put("/v1/models")
+    assert method.status_code == 405
+    assert set(method.json()) == {"error"}
+
+
 async def test_queue_limit(setup):
     g, client, body = setup
     g.limit=0
@@ -266,6 +276,43 @@ async def test_contract_models_and_anonymous_conversation_auth(setup):
     )
     assert unknown.status_code == 404
     assert unknown.json()["error"]["code"] == "model_not_found"
+    missing = await client.post("/v1/chat/completions", json={"messages": []})
+    assert missing.status_code == 400
+    assert missing.json()["error"]["code"] == "invalid_request"
+
+
+async def test_concurrent_conversation_turns_admit_only_one(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Concurrent user")
+    headers = auth_headers(user["api_key"])
+    chat = {
+        "model": body["model"],
+        "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 2,
+        "stream": True,
+    }
+    first = await client.post("/v1/chat/completions", headers=headers, json=chat)
+    conversation_id = first.headers["x-conversation-id"]
+
+    async def slow_worker(_request):
+        await asyncio.sleep(.2)
+        return httpx.Response(200, text=(
+            'event: token\ndata: {"text": "test ", "tokens": 1}\n\n'
+            'event: end\ndata: {"finish_reason": "stop"}\n\n'
+        ))
+
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(slow_worker))
+    turn = {**chat, "conversation_id": conversation_id}
+    responses = await asyncio.gather(*(
+        client.post("/v1/chat/completions", headers=headers, json=turn) for _ in range(2)
+    ))
+    assert sorted(response.status_code for response in responses) == [200, 409]
+    rejected = next(response for response in responses if response.status_code == 409)
+    assert rejected.json()["error"]["code"] == "conversation_busy"
+    assert "x-request-id" not in rejected.headers
+    conversation = await client.get(f"/v1/conversations/{conversation_id}", headers=headers)
+    assert len(conversation.json()["turns"]) == 2
 
 
 async def test_anonymous_chat_is_not_persisted_or_exposed(setup):
@@ -328,3 +375,25 @@ async def test_chat_acceptance_is_persisted_before_worker_assignment(setup):
     assert "data: [DONE]" not in response.text
     detail = await client.get(f"/v1/requests/{request_id}", headers=auth_headers(user["api_key"]))
     assert detail.json()["status"] == "failed"
+
+
+async def test_chat_worker_truncation_is_failed_not_completed(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Truncated stream user")
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda _request: httpx.Response(200, text='event: token\ndata: {"text":"partial","tokens":1}\n\n')
+    ))
+    headers = auth_headers(user["api_key"])
+    response = await client.post("/v1/chat/completions", headers=headers, json={
+        "model": body["model"],
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": True,
+        "max_tokens": 2,
+    })
+    assert response.status_code == 200
+    assert '"error"' in response.text
+    assert "data: [DONE]" not in response.text
+    detail = await client.get(f"/v1/requests/{response.headers['x-request-id']}", headers=headers)
+    assert detail.json()["status"] == "failed"
+    assert detail.json()["result"] is None

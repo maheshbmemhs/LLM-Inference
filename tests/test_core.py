@@ -2,6 +2,9 @@ import heapq
 import time
 from types import SimpleNamespace
 
+import httpx
+import pytest
+
 from inference.cache import SimulatedCache, token_ids
 from inference.controller import ScalingPolicy
 from inference.prediction import Predictor, choose
@@ -102,3 +105,15 @@ def test_multi_sequence_prefill_uses_remaining_overlap():
                                   SimpleNamespace(ttft_ms=1000, tpot_ms=100))
     assert estimate["parts_ms"]["queue"] > 0
     assert estimate["parts_ms"]["prefill"] == predictor.prefill(512, 0, 1)
+
+
+async def test_worker_rejects_truncated_model_stream():
+    from inference.worker.engine import stream_generation
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(
+        200, text='data: {"choices":[{"text":"partial"}]}\n\n'
+    ))
+    async with httpx.AsyncClient(transport=transport) as client:
+        body = {"model": "model", "prompt": "hello", "max_tokens": 1}
+        with pytest.raises(RuntimeError, match="ended before completion"):
+            _ = [event async for event in stream_generation(body, None, client, "gpu", False, "http://model")]

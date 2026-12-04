@@ -3,7 +3,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, select, update
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, event, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -28,6 +28,8 @@ def database_path():
 def database_url():
     configured_url = os.getenv("INFERENCE_DATABASE_URL")
     if configured_url:
+        if make_url(configured_url).drivername != "sqlite+aiosqlite":
+            raise ValueError("INFERENCE_DATABASE_URL must use sqlite+aiosqlite")
         return configured_url
     return f"sqlite+aiosqlite:///{database_path()}"
 
@@ -110,6 +112,15 @@ class Database:
         if parsed_url.get_backend_name() == "sqlite" and parsed_url.database not in (None, ":memory:"):
             Path(parsed_url.database).expanduser().parent.mkdir(parents=True, exist_ok=True)
         self.engine = create_async_engine(url)
+
+        @event.listens_for(self.engine.sync_engine, "connect")
+        def configure_sqlite(connection, _record):
+            cursor = connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=5000")
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.close()
+
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def create_schema(self):

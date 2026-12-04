@@ -81,7 +81,7 @@ async def generate(request: Request):
         try:
             async for event in stream_generation(body, request, client, MODE, MOONCAKE, VLLM_URL):
                 yield event
-        except (httpx.HTTPError, ValueError) as exc:
+        except (httpx.HTTPError, ValueError, RuntimeError) as exc:
             yield sse("error", {"message": "Worker inference failed", "type": type(exc).__name__})
         finally:
             active -= 1

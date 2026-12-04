@@ -15,6 +15,8 @@ The RTX 3050 6GB configuration uses FP16, a 2,048-token total context, at most 5
 
 This laptop configuration is separate from the shared System Contract v0.2 target. Measured runs must use the agreed Qwen3.5-9B or Qwen3.5-27B revision, tokenizer, dtype, and cloud GPU type. The contract's Qwen3.5-2B revision is development-only; the current local Qwen2.5 catalog and synthetic simulation are not evidence of contract or GPU conformance.
 
+The selected measured model is `Qwen/Qwen3.5-9B` at revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a`; the cloud GPU model remains undecided. The measured configuration and real Qwen3.5-2B CPU backend have not yet been implemented. `MODEL_CATALOG` selects a catalog, but selecting one does not by itself establish a valid measured configuration.
+
 For installation on this machine, `bash scripts/setup_local_gpu.sh` creates a Python 3.12 environment and downloads the pinned model. This is a substantial download. All models, dependencies, caches, and temporary download data use the external volume:
 
 | Data | Location |
@@ -70,7 +72,7 @@ curl -N http://127.0.0.1:8000/v1/infer \
 
 ### API authentication and state storage
 
-The local development default stores authenticated users, hashed API keys, and owned inference requests in SQLite at `data/inference.db`; `INFERENCE_DB_PATH` changes that path. For a multi-gateway deployment, set `INFERENCE_DATABASE_URL` to a shared SQLAlchemy async URL such as `postgresql+asyncpg://...`; the `asyncpg` driver is included. This enables the persistence layer to use a shared database, but the Docker deployment, database lifecycle, and cross-gateway/fault acceptance checks are not yet implemented or validated. A local SQLite file is not shared multi-gateway state. Configure the admin credential with `GATEWAY_ADMIN_API_KEY`; the deployment must supply it and the API never returns it except for newly generated user keys.
+The local development default stores authenticated users, hashed API keys, conversations, and owned inference requests in SQLite at `data/inference.db`; `INFERENCE_DB_PATH` changes that path. `INFERENCE_DATABASE_URL`, if set, must use `sqlite+aiosqlite`. SQLite uses WAL and a busy timeout, but this alone does not provide the required shared state service or cross-gateway fault recovery; those are not yet implemented or validated. Configure the admin credential with `GATEWAY_ADMIN_API_KEY`; the deployment must supply it and the API never returns it except for newly generated user keys.
 
 Install the project dependencies, then run migrations before starting the gateway (from the repository root):
 

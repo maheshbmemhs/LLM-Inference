@@ -81,3 +81,21 @@ def test_stream_error_is_visible():
         assert not app.exception
         assert any('No worker available' in error.value for error in app.error)
         assert app.session_state['run']['status'] == 'failed'
+
+
+def test_openai_stream_completion_does_not_render_as_routing_trace():
+    import queue
+    import threading
+    with patch('httpx.get', side_effect=fake_get):
+        app = AppTest.from_file('ui/app.py', default_timeout=10).run()
+        app.radio[0].set_value('Playground').run()
+        events = queue.Queue()
+        events.put(('token', {'text': 'answer'}))
+        events.put(('complete', {}))
+        events.put(('closed', {}))
+        app.session_state['run'] = {'id': 'request123456', 'events': events, 'stop': threading.Event(),
+                                    'status': 'queued', 'text': '', 'trace': None, 'error': None}
+        app.run()
+        assert not app.exception
+        assert app.session_state['run']['status'] == 'completed'
+        assert any('answer' in value.value for value in app.text)

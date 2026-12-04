@@ -52,14 +52,16 @@ def get(path, api_key=None, params=None):
 
 @st.cache_data(ttl=10)
 def models():
-    response = get("/v1/models")
-    if "models" in response:
-        return response
+    response = httpx.get(API + "/v1/models", timeout=3)
+    response.raise_for_status()
+    body = response.json()
+    if "models" in body:
+        return body
     return {
-        "mode": os.getenv("INFERENCE_MODE", "gpu"),
+        "mode": response.headers.get("X-Inference-Mode", "unknown"),
         "models": [
             {"id": item["id"], "max_output_tokens": int(os.getenv("MAX_OUTPUT_TOKENS", "1024"))}
-            for item in response.get("data", [])
+            for item in body.get("data", [])
         ],
     }
 
@@ -137,7 +139,7 @@ def stream_request(payload, rid, events, stop, api_key):
                         value = line[6:]
                         if value == "[DONE]":
                             events.put(("complete", {}))
-                            continue
+                            break
                         item = json.loads(value)
                         if event == "message" and "choices" in item:
                             events.put(("running", {"id": rid}))
@@ -145,8 +147,6 @@ def stream_request(payload, rid, events, stop, api_key):
                             delta = choice.get("delta", {})
                             if delta.get("content"):
                                 events.put(("token", {"text": delta["content"]}))
-                            if choice.get("finish_reason") is not None:
-                                events.put(("complete", item))
                         elif event == "message" and "error" in item:
                             events.put(("error", item["error"]))
                         else:
@@ -197,6 +197,8 @@ except (httpx.HTTPError, ValueError):
     st.stop()
 if catalog["mode"] == "simulation":
     st.info("SIMULATION · Generated text, token counts, cache behavior, and latency predictions are synthetic. No model is downloaded.")
+elif catalog["mode"] == "unknown":
+    st.warning("Inference mode is unknown; generated output may be synthetic.")
 st.markdown(
     '<div class="eyebrow">LIVE INFERENCE CONTROL PLANE</div>',
     unsafe_allow_html=True,
@@ -228,7 +230,11 @@ if page == "Playground":
                 conversations = list(dict.fromkeys(
                     item["conversation_id"] for item in history if item.get("conversation_id")
                 ))
+            except httpx.HTTPStatusError as exc:
+                st.error(api_error(exc.response))
+                conversations = []
             except (httpx.HTTPError, ValueError, KeyError):
+                st.error("Conversations are unavailable. Check the key and service, then retry.")
                 conversations = []
             options = [None, *conversations]
             conversation_id = st.selectbox(
@@ -286,7 +292,7 @@ if page == "Playground":
             elif event == "token":
                 run["text"] += data["text"]
             elif event == "complete":
-                run.update(trace=data, status="completed")
+                run["status"] = "completed"
             elif event == "error":
                 run.update(error=data["message"], status="failed")
             elif event == "closed" and run["status"] in ("queued", "executing"):
