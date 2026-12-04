@@ -55,10 +55,10 @@ class Gateway:
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(300, connect=2))
         self.reservations = Counter()
         self.requests = OrderedDict()
+        self.request_owners = {}
         self.live = {}
         self.jobs = {}
         self.executions = {}
-        self.cancelled_ids = OrderedDict()
         self.cache = SimulatedCache()
         self.arrivals = deque(maxlen=10000)
         self.counts = Counter()
@@ -66,10 +66,12 @@ class Gateway:
         self.router = Router(self)
         self.scheduler = EDFScheduler(self)
 
-    def record(self, record):
+    def record(self, record, owner):
         self.requests[record["id"]] = record
+        self.request_owners[record["id"]] = owner
         while len(self.requests) > 1000:
-            self.requests.popitem(last=False)
+            request_id, _ = self.requests.popitem(last=False)
+            self.request_owners.pop(request_id, None)
 
     async def refresh(self):
         while True:
@@ -240,8 +242,6 @@ async def infer(body: InferenceRequest, request: Request):
         raise HTTPException(400, "X-Request-ID must be URL-safe and at most 64 characters")
     if rid in g.requests or rid in g.live:
         raise HTTPException(409, "Duplicate request ID")
-    if rid in g.cancelled_ids:
-        raise HTTPException(409, "Request cancelled before admission")
     g.sequence += 1
     job = Job(arrival + body.slo.ttft_ms / 1000, g.sequence, rid, body, tokens, arrival, asyncio.get_running_loop().create_future())
     record = {"id": rid, "model": body.model, "arrival": time.time(), "status": "queued", "mode": g.mode,
@@ -249,7 +249,7 @@ async def infer(body: InferenceRequest, request: Request):
     g.live[rid] = record
     g.jobs[rid] = job
     if owner_user_id is not None:
-        g.record(record)
+        g.record(record, owner_user_id)
     g.arrivals.append(time.time())
     g.counts["accepted"] += 1
     heapq.heappush(g.queue, job)
@@ -436,10 +436,18 @@ async def infer(body: InferenceRequest, request: Request):
 async def cancel(rid: str, request: Request):
     g = request.app.state.gateway
     if not REQUEST_ID_PATTERN.fullmatch(rid):
-        raise HTTPException(400, "Request ID must be URL-safe and at most 64 characters")
-    g.cancelled_ids[rid] = time.time()
-    while len(g.cancelled_ids) > 1000:
-        g.cancelled_ids.popitem(last=False)
+        raise_api_error(400, "invalid_request", "Request ID must be URL-safe and at most 64 characters")
+    principal = await authenticate(request)
+    owner_user_id = principal.user_id
+    if owner_user_id is None:
+        raise_api_error(404, "not_found", "Request not found")
+    # Queued requests may not have a database row yet. Their owner is recorded
+    # in memory at admission; completed or otherwise persisted requests fall
+    # back to the durable ownership query.
+    if g.request_owners.get(rid) != owner_user_id:
+        owned_record = await g.db.get_owned_request(rid, owner_user_id)
+        if owned_record is None:
+            raise_api_error(404, "not_found", "Request not found")
     job = g.jobs.get(rid)
     if job:
         job.cancelled = True
@@ -464,7 +472,7 @@ async def dashboard(request: Request):
                         "ready_replicas": sum(r["state"] == "ready" and not r["telemetry_stale"] for r in replicas),
                         "pending_replicas": sum(r["state"] == "pending" for r in replicas),
                         "slo_attainment": g.counts["slo_met"] / g.counts["completed"] if g.counts["completed"] else None},
-            "replicas": replicas, "requests": list(g.requests.values())[-100:][::-1], "events": g.registry["events"][-100:][::-1]}
+            "replicas": replicas, "events": g.registry["events"][-100:][::-1]}
 
 
 @app.get("/v1/requests/{rid}")

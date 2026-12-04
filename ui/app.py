@@ -3,7 +3,6 @@ import json
 import os
 import queue
 import threading
-import time
 import uuid
 from datetime import datetime
 
@@ -14,18 +13,32 @@ import streamlit as st
 API = os.getenv("GATEWAY_URL", "http://127.0.0.1:8000")
 st.set_page_config(page_title="Inference Observatory", page_icon="◈", layout="wide")
 st.markdown("""<style>
-[data-testid="stAppViewContainer"]{background:#f5f8fb}
-[data-testid="stSidebar"]{background:#142338}
-[data-testid="stSidebar"] *{color:#142338}
-.block-container{padding-top:2rem;max-width:1600px}
-h1{letter-spacing:-1.1px;color:#1e344b;font-weight:650!important}
-h2,h3{color:#29465b}
-[data-testid="stMetric"]{background:white;border:1px solid #e0e8ef;border-radius:10px;padding:16px 20px}
-[data-testid="stMetricLabel"]{color:#71859a}
-[data-testid="stMetricValue"]{font-size:1.8rem}
-[data-testid="stVerticalBlockBorderWrapper"]{background:white;border-radius:12px}
-.eyebrow{font-size:11px;letter-spacing:2px;color:#7b91a5;font-weight:600}
-.subtitle{color:#74899b;font-size:14px;margin-top:-12px;margin-bottom:24px}
+[data-testid="stAppViewContainer"]{background:#f4f7fb}
+[data-testid="stHeader"]{background:transparent}
+[data-testid="stSidebar"]{background:linear-gradient(180deg,#101c2d 0%,#192b42 100%)}
+[data-testid="stSidebar"] *{color:#e7edf5}
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p{color:#9eafc3}
+[data-testid="stSidebar"] [data-testid="stRadio"] label{border-radius:8px;padding:5px 8px}
+[data-testid="stSidebar"] [data-testid="stVerticalBlockBorderWrapper"]{background:transparent!important;border:0;box-shadow:none}
+[data-testid="stSidebar"] [data-testid="stRadio"] [role="radiogroup"]{background:transparent}
+[data-testid="stSidebar"] [data-testid="stRadio"] label:hover{background:#ffffff12}
+[data-testid="stMain"] h1,[data-testid="stMain"] h2,[data-testid="stMain"] h3{color:#17283d!important}
+[data-testid="stMain"] h3{font-size:1.2rem!important;letter-spacing:-.2px}
+[data-testid="stMain"] [data-testid="stMarkdownContainer"] p{color:#52657c}
+.block-container{padding:2rem 2.5rem 3rem;max-width:1500px}
+h1{letter-spacing:-1.2px;font-weight:700!important}
+h2,h3{color:#21364e!important}
+[data-testid="stMetric"]{background:#fff;border:1px solid #e5eaf1;border-radius:12px;padding:15px 18px;box-shadow:0 2px 8px #18324a08}
+[data-testid="stMetricLabel"]{color:#708198}
+[data-testid="stMetricValue"]{font-size:1.5rem!important;color:#17283d}
+[data-testid="stMain"] [data-testid="stVerticalBlockBorderWrapper"]{background:#fff;border:1px solid #e5eaf1;border-radius:14px}
+.eyebrow{font-size:11px;letter-spacing:1.8px;color:#60758d;font-weight:700}
+.brand{font-size:19px;font-weight:700;line-height:1.2;color:#fff!important;margin:8px 0 22px}
+.brand-mark{display:inline-flex;width:32px;height:32px;align-items:center;justify-content:center;margin-right:9px;border-radius:10px;background:#1f806f;color:white!important}
+.status-pill{display:inline-block;border-radius:20px;padding:6px 11px;font-size:11px;font-weight:700;letter-spacing:.5px}
+.status-healthy{background:#e5f5ee;color:#177151}
+.status-waiting{background:#fff4dc;color:#966400}
+.status-degraded{background:#fde9e8;color:#a23834}
 .formula{font-family:monospace;background:#f1f7f8;padding:18px;border-radius:8px;color:#568179}
 </style>""", unsafe_allow_html=True)
 
@@ -45,7 +58,7 @@ def milliseconds(value):
     return "—" if value is None else f"{value:.1f} ms"
 
 
-def render_trace(trace):
+def render_trace(trace, include_candidates=True):
     st.subheader("Routing decision")
     st.caption(f"Request {trace['id'][:12]} · {trace['status']}")
     st.write(trace.get("reason", "Waiting for a ready replica."))
@@ -67,8 +80,9 @@ def render_trace(trace):
         st.caption("Cached blocks were found, but estimated transfer plus warm prefill exceeds recomputation cost.")
     if "observed_cached_tokens" in trace:
         st.caption(f"Engine-reported cached tokens: {trace['observed_cached_tokens'] if trace['observed_cached_tokens'] is not None else 'unknown'}")
-    with st.expander("Compare candidate replicas"):
-        st.dataframe(pd.DataFrame([{k: c[k] for k in ("replica_id", "node", "profile", "ttft_ms", "tpot_ms", "cached_tokens", "meets_slo")} for c in trace.get("candidates", [])]), hide_index=True, use_container_width=True)
+    if include_candidates:
+        with st.expander("Compare candidate replicas"):
+            st.dataframe(pd.DataFrame([{k: c[k] for k in ("replica_id", "node", "profile", "ttft_ms", "tpot_ms", "cached_tokens", "meets_slo")} for c in trace.get("candidates", [])]), hide_index=True, use_container_width=True)
     if trace.get("error"):
         st.error(trace["error"])
 
@@ -97,17 +111,9 @@ def stream_request(payload, rid, events, stop):
 
 
 with st.sidebar:
-    st.markdown("## ◈ Inference\n### Observatory")
-    st.caption("LOCAL WORKSPACE")
-    page = st.radio("Navigation", ["Playground", "Dashboard"], label_visibility="collapsed")
-    # st.divider()
-    # st.write("SLO-aware serving")
-    # st.caption("Inspect every decision.\n\nMeasure every response.")
-    # st.caption("Qwen · vLLM · whole-GPU serving")
-
-st.markdown('<div class="eyebrow">INFERENCE CONTROL ROOM</div>', unsafe_allow_html=True)
-st.title("Prompt. Route. Observe." if page == "Playground" else "Dashboard")
-# st.markdown('<p class="subtitle">Set latency targets. Inspect replica selection. Follow capacity changes.</p>', unsafe_allow_html=True)
+    st.markdown('<div class="brand"><span class="brand-mark">◈</span>Inference<br>&nbsp;&nbsp;&nbsp;Observatory</div>', unsafe_allow_html=True)
+    st.caption("SLO-AWARE MODEL SERVING")
+    page = st.radio("Navigation", ["Overview", "Playground"], label_visibility="collapsed")
 
 try:
     catalog = models()
@@ -116,28 +122,16 @@ except (httpx.HTTPError, ValueError):
     st.stop()
 if catalog["mode"] == "simulation":
     st.info("SIMULATION · Generated text, token counts, cache behavior, and latency predictions are synthetic. No model is downloaded.")
-# else:
-    # st.info("REAL GPU INFERENCE · Qwen runs on your NVIDIA GPU. One replica; predictions show their calibration source. Distributed cache is optional.")
-
-
-@st.fragment(run_every="2s")
-def overview():
-    try:
-        snapshot = get("/v1/dashboard")
-    except (httpx.HTTPError, ValueError):
-        st.warning("Backend unavailable. Reconnecting…")
-        return
-    m = snapshot["metrics"]
-    columns = st.columns(4)
-    for column, label, value in zip(columns, ["Requests / second", "Ready / pending replicas", "Queued requests", "SLO attainment"],
-                                    [f"{m['request_rate']:.2f}", f"{m['ready_replicas']} / {m['pending_replicas']}", m["queue_depth"],
-                                     "—" if m["slo_attainment"] is None else f"{m['slo_attainment']:.1%}"]):
-        column.metric(label, value)
-    if snapshot.get("warning"):
-        st.warning(snapshot["warning"])
-
-
-overview()
+st.markdown(
+    '<div class="eyebrow">LIVE INFERENCE CONTROL PLANE</div>',
+    unsafe_allow_html=True,
+)
+st.title("System overview" if page == "Overview" else "Inference playground")
+st.caption(
+    "A live read on traffic, latency objectives, and serving capacity."
+    if page == "Overview"
+    else "Send a prompt, set latency targets, and inspect how it was routed."
+)
 if "run" not in st.session_state:
     st.session_state.run = None
 
@@ -190,16 +184,8 @@ if page == "Playground":
                 run.update(error="Stream ended before completion", status="failed")
         st.subheader("Response")
         st.caption(run["status"].upper())
-        if run["status"] in ("queued", "executing") and st.button("■ Cancel request", key="cancel"):
-            try:
-                response = httpx.post(API + f"/v1/requests/{run['id']}/cancel", timeout=3)
-                response.raise_for_status()
-                run["stop"].set()
-                run["status"] = "cancelled"
-                if run["trace"]:
-                    run["trace"]["status"] = "cancelled"
-            except httpx.HTTPError:
-                st.error("Could not confirm cancellation. Try again.")
+        if run["status"] in ("queued", "executing"):
+            st.caption("Cancellation requires authentication. The anonymous playground cannot cancel server-side requests.")
         if run["error"]:
             st.error(run["error"])
         # Plain text prevents model output becoming HTML or markdown UI controls.
@@ -211,56 +197,83 @@ if page == "Playground":
         live_result()
 else:
     @st.fragment(run_every="2s")
-    def dashboard():
+    def overview_page():
         try:
             snapshot = get("/v1/dashboard")
         except (httpx.HTTPError, ValueError):
-            st.warning("Dashboard temporarily unavailable; retrying.")
+            st.warning("Overview temporarily unavailable; retrying.")
             return
-        requests = snapshot["requests"]
-        completed = [r for r in reversed(requests) if r["status"] == "completed"][-30:]
-        a, b = st.columns([1.2, 1])
-        with a, st.container(border=True):
-            st.subheader("Latency over recent requests")
-            st.caption("TTFT · milliseconds")
-            if completed:
-                st.line_chart(pd.DataFrame({"Predicted": [r["selected"]["ttft_ms"] for r in completed],
-                                           "Observed": [r.get("actual_ttft_ms") for r in completed]}), color=["#9ba8ba", "#148b7c"])
+
+        metrics = snapshot["metrics"]
+        replicas = snapshot.get("replicas", [])
+        events = snapshot.get("events", [])
+        ready = metrics.get("ready_replicas", 0)
+        pending = metrics.get("pending_replicas", 0)
+        warning = snapshot.get("warning")
+        status, status_class = (
+            ("DEGRADED", "status-degraded") if warning else
+            ("WAITING FOR WORKERS", "status-waiting") if ready == 0 else
+            ("OPERATIONAL", "status-healthy")
+        )
+        st.markdown(
+            f'<span class="status-pill {status_class}">● {status}</span>'
+            f' &nbsp; <span style="color:#708198">Allocation · {snapshot.get("allocation_backend", "unknown")}</span>',
+            unsafe_allow_html=True,
+        )
+        if warning:
+            st.warning(warning)
+        elif ready == 0:
+            st.info("The gateway is connected, but no ready worker is available yet.")
+
+        slo = metrics.get("slo_attainment")
+        cards = st.columns(5)
+        cards[0].metric("Req / sec", f"{metrics.get('request_rate', 0):.2f}")
+        cards[1].metric("SLO", "—" if slo is None else f"{slo:.0%}")
+        cards[2].metric("Completed", metrics.get("completed", 0))
+        cards[3].metric("Replicas", f"{ready}/{ready + pending}")
+        cards[4].metric("Queue", metrics.get("queue_depth", 0))
+
+        latency, fleet = st.columns([1.35, 1], gap="large")
+        with latency, st.container(border=True):
+            st.subheader("Latency at a glance")
+            st.caption("Per-request latency comparisons and traces are hidden from the public dashboard.")
+
+        with fleet, st.container(border=True):
+            st.subheader("Serving capacity")
+            st.caption(f"{len(replicas)} registered · {ready} ready · {pending} pending")
+            if replicas:
+                st.dataframe(
+                    pd.DataFrame([{
+                        "Replica": replica.get("id", "—"),
+                        "Node": replica.get("node", "—"),
+                        "State": replica.get("state", "unknown").title(),
+                        "Active": replica.get("active", 0),
+                        "Telemetry": "Stale" if replica.get("telemetry_stale") else "Fresh",
+                    } for replica in replicas]),
+                    hide_index=True,
+                    use_container_width=True,
+                )
             else:
-                st.caption("Complete a request to see latency measurements.")
-        with b, st.container(border=True):
-            st.subheader("Reusable prefix")
-            st.caption("Estimated tokens")
-            if completed:
-                st.bar_chart(pd.DataFrame({"Tokens": [r["selected"]["cached_tokens"] for r in completed]}), color="#2eab95")
+                st.caption("No workers have registered with the controller.")
+
+        recent, activity = st.columns([1.35, 1], gap="large")
+        with recent, st.container(border=True):
+            st.subheader("Request history")
+            st.caption("Request IDs and per-request details are hidden from the public dashboard.")
+
+        with activity, st.container(border=True):
+            st.subheader("Recent activity")
+            if events:
+                for event in events[:6]:
+                    when = datetime.fromtimestamp(event["timestamp"]).strftime("%H:%M:%S")
+                    st.caption(f"{when} · {event.get('kind', 'event').replace('_', ' ').title()}")
+                    st.write(event.get("message", ""))
             else:
-                st.caption("Cache estimates will appear here.")
-        with st.container(border=True):
-            st.subheader("Replica fleet")
-            st.caption(f"Allocation: {snapshot['allocation_backend']}")
-            for node in sorted({r["node"] for r in snapshot["replicas"]}):
-                st.markdown(f"**{node}**")
-                st.dataframe(pd.DataFrame([{k: r[k] for k in ("id", "model", "profile", "state", "active", "telemetry_stale")} for r in snapshot["replicas"] if r["node"] == node]), hide_index=True, use_container_width=True)
-            if not snapshot["replicas"]:
-                st.caption("Waiting for workers to register.")
-        a, b = st.columns([1.2, 1])
-        with a, st.container(border=True):
-            st.subheader("Request inspection")
-            st.caption(f"{snapshot['metrics'].get('rejected', 0)} rejected requests · prompt content is not retained")
-            if requests:
-                ids = [r["id"] for r in requests]
-                rid = st.selectbox("Request", ids, format_func=lambda value: value[:12], key="inspect")
-                trace = next(r for r in requests if r["id"] == rid)
-                render_trace(trace)
-            else:
-                st.caption("No requests yet.")
-        with b, st.container(border=True):
-            st.subheader("Scaling timeline")
-            for event in snapshot["events"][:30]:
-                st.caption(f"{datetime.fromtimestamp(event['timestamp']).strftime('%H:%M:%S')} · {event['kind']}")
-                st.write(event["message"])
-                st.caption(event.get("replica_id", "") + (f" · desired {event['desired']}" if "desired" in event else ""))
-            if not snapshot["events"]:
-                st.caption("Controller events will appear here.")
-        st.caption(f"Refreshes every 2 seconds · updated {datetime.fromtimestamp(snapshot['timestamp']).strftime('%H:%M:%S')}")
-    dashboard()
+                st.caption("Scaling and controller events will appear here.")
+
+        st.caption(
+            f"Auto-refreshes every 2 seconds · last updated "
+            f"{datetime.fromtimestamp(snapshot['timestamp']).strftime('%H:%M:%S')}"
+        )
+
+    overview_page()
