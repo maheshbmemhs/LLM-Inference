@@ -48,7 +48,9 @@ The repository slash becomes `--` in the model directory. The launcher requires 
 
 ## Behavior
 
-The playground accepts a prompt, model, output limit, temperature, and an optional conversation. Enter a user API key in the sidebar for private history, request details, conversation continuation, and owner-only cancellation. The optional user-creation panel accepts an admin key as a masked input and shows a newly generated user key only after creation. Simulation mode is explicitly labeled synthetic. The overview keeps aggregate metrics, replicas, telemetry freshness, and lifecycle events and adds the signed-in user's paginated request history.
+The playground accepts a prompt, model, output limit, temperature, and an optional conversation. Enter a user API key in the sidebar for private history, request details, conversation continuation, and owner-only cancellation. The first authenticated prompt starts a conversation; select a saved conversation to see its turns and continue it, or start a new one. Changing keys clears the selection and displayed response. The optional user-creation panel accepts an admin key as a masked input and shows a newly generated user key only after creation. Simulation mode is explicitly labeled synthetic and does not demonstrate model memory. The overview keeps aggregate metrics, replicas, telemetry freshness, and lifecycle events and adds the signed-in user's paginated request history.
+
+For context, completed turns are replayed in order; failed, cancelled, and incomplete turns are omitted. If the initial turn fails, its system messages are retained, but its other messages are omitted. The contract supports the system, user, and assistant roles; it does not define a developer role.
 
 Authenticated request cancellation and request-detail access use Bearer API keys stored as hashes in the local SQLite user store. Create users with the admin-only `/v1/org/users` endpoint; the generated key is returned once and can be revoked by deleting its user. Anonymous inference remains available, but anonymous requests cannot be cancelled by ID or read through the request-detail endpoint. Never put API keys in client logs or responses.
 
@@ -82,6 +84,7 @@ curl -N http://127.0.0.1:8000/v1/infer \
 - `GET /v1/models`: OpenAI-compatible model list.
 - `POST /v1/chat/completions`: OpenAI-compatible streaming and non-streaming chat responses. Authenticated requests are persisted and create or continue a conversation; anonymous requests are not persisted.
 - `GET /v1/history`: authenticated, user-scoped request history with cursor pagination.
+- `GET /v1/conversations`: authenticated, user-scoped conversation list ordered by creation time, newest first. `limit` (default 50, maximum 200) and `before` (the previous page's `next_before` ID) page through `{"items": [{"id", "created_at"}], "next_before": ...}`.
 - `GET /v1/conversations/{id}`: authenticated conversation turns.
 - `POST /v1/infer`: legacy SSE metadata, token, completion, and error events. Anonymous requests or user Bearer keys are accepted. Queue saturation returns 429; no available worker within 30 seconds returns 503.
 - `GET /v1/dashboard`: public aggregate metrics, replicas, and operational events; no per-request details.

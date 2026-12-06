@@ -356,6 +356,7 @@ async def chat_completions(request: Request):
     if user_message is None:
         _chat_error(400, "invalid_request", "At least one user message is required")
     context_messages = parsed_messages
+    context_turn_count = None
     if conversation_id is not None:
         async with g.db.sessions() as session:
             conversation = await session.scalar(
@@ -376,13 +377,21 @@ async def chat_completions(request: Request):
             ).all()
             if any(turn.status in {"queued", "running"} for turn, _ in turns):
                 _chat_error(409, "conversation_busy", "A turn in this conversation is still active")
+            context_turn_count = len(turns)
             context_messages = []
             for turn, initial_messages in turns:
+                if turn.status != "completed" or turn.assistant_message is None:
+                    if initial_messages:
+                        context_messages.extend(
+                            message for message in json.loads(initial_messages)
+                            if message["role"] == "system"
+                        )
+                    continue
                 if initial_messages:
                     context_messages.extend(json.loads(initial_messages))
                 else:
                     context_messages.append({"role": "user", "content": turn.user_message})
-                context_messages.append({"role": "assistant", "content": turn.assistant_message or ""})
+                context_messages.append({"role": "assistant", "content": turn.assistant_message})
             context_messages.extend(parsed_messages)
     prompt = "\n".join(f"{message['role']}: {message['content']}" for message in context_messages)
     if len(prompt) > 100000:
@@ -392,17 +401,6 @@ async def chat_completions(request: Request):
     if conversation_id is None and principal is not None:
         conversation_id = uuid.uuid4().hex
         new_conversation = True
-        now = utcnow()
-        async with g.db.sessions() as session:
-            async with session.begin():
-                session.add(
-                    Conversation(
-                        id=conversation_id,
-                        user_id=principal.user_id,
-                        created_at=now,
-                        updated_at=now,
-                    )
-                )
 
     legacy_body = InferenceRequest(
         model=model_id,
@@ -415,29 +413,16 @@ async def chat_completions(request: Request):
     request.state.chat_user_message = user_message or prompt
     request.state.chat_messages = context_messages
     request.state.chat_initial_messages = parsed_messages if new_conversation else None
+    request.state.chat_new_conversation = new_conversation
+    request.state.chat_context_turn_count = context_turn_count
     request.state.chat_generation = {
         "temperature": temperature,
         "top_p": top_p,
         "seed": seed,
         "ignore_eos": ignore_eos,
     }
-    try:
-        response = await infer(legacy_body, request)
-    except HTTPException:
-        if new_conversation:
-            async with g.db.sessions() as session:
-                async with session.begin():
-                    conversation = await session.get(Conversation, conversation_id)
-                    if conversation is not None:
-                        await session.delete(conversation)
-        raise
+    response = await infer(legacy_body, request)
     if response.status_code != 200:
-        if new_conversation:
-            async with g.db.sessions() as session:
-                async with session.begin():
-                    conversation = await session.get(Conversation, conversation_id)
-                    if conversation is not None:
-                        await session.delete(conversation)
         return response
 
     request_id = response.headers["X-Request-ID"]
@@ -627,6 +612,12 @@ async def infer(body: InferenceRequest, request: Request):
                         if active_owner != owner_user_id:
                             raise_api_error(401, "unauthorized", "Invalid or revoked API key")
                         if conversation_id:
+                            if getattr(request.state, "chat_new_conversation", False):
+                                session.add(Conversation(
+                                    id=conversation_id, user_id=owner_user_id,
+                                    created_at=created_at, updated_at=created_at,
+                                ))
+                                await session.flush()
                             active_turn = await session.scalar(
                                 select(ConversationTurn.id).where(
                                     ConversationTurn.conversation_id == conversation_id,
@@ -635,6 +626,15 @@ async def infer(body: InferenceRequest, request: Request):
                             )
                             if active_turn is not None:
                                 raise_api_error(409, "conversation_busy", "A turn in this conversation is still active")
+                            expected_count = getattr(request.state, "chat_context_turn_count", None)
+                            if expected_count is not None:
+                                current_count = await session.scalar(
+                                    select(func.count()).select_from(ConversationTurn).where(
+                                        ConversationTurn.conversation_id == conversation_id
+                                    )
+                                )
+                                if current_count != expected_count:
+                                    raise_api_error(409, "conversation_busy", "Conversation changed; retry the turn")
                         session.add(InferenceRequestRecord(
                             id=rid,
                             user_id=owner_user_id,
@@ -800,7 +800,7 @@ async def infer(body: InferenceRequest, request: Request):
                             raise RuntimeError("No worker available before queue timeout")
                         await asyncio.sleep(.02)
                     if job.cancelled:
-                        raise RuntimeError("Request cancelled")
+                        raise asyncio.CancelledError()
                     replica, prediction = job.assigned.result()
                 record["status"] = "running"
                 if owner_user_id is not None:
@@ -1067,6 +1067,41 @@ async def history(request: Request, limit: int = 50, before: str | None = None):
             for record in records
         ],
         "next_before": records[-1].id if has_more and records else None,
+    }
+
+
+@app.get("/v1/conversations")
+async def list_conversations(request: Request, limit: int = 50, before: str | None = None):
+    principal = await authenticate(request)
+    if principal.user_id is None:
+        raise_api_error(401, "unauthorized", "A user API key is required")
+    if not 1 <= limit <= 200:
+        _chat_error(400, "invalid_request", "limit must be between 1 and 200")
+    async with request.app.state.gateway.db.sessions() as session:
+        query = select(Conversation).where(Conversation.user_id == principal.user_id)
+        if before is not None:
+            cursor = await session.scalar(
+                select(Conversation).where(
+                    Conversation.id == before, Conversation.user_id == principal.user_id,
+                )
+            )
+            if cursor is None:
+                _chat_error(404, "not_found", "Conversation not found")
+            query = query.where(
+                (Conversation.created_at < cursor.created_at)
+                | ((Conversation.created_at == cursor.created_at) & (Conversation.id < cursor.id))
+            )
+        conversations = (await session.execute(
+            query.order_by(Conversation.created_at.desc(), Conversation.id.desc()).limit(limit + 1)
+        )).scalars().all()
+    has_more = len(conversations) > limit
+    conversations = conversations[:limit]
+    return {
+        "items": [
+            {"id": conversation.id, "created_at": timestamp(conversation.created_at)}
+            for conversation in conversations
+        ],
+        "next_before": conversations[-1].id if has_more else None,
     }
 
 

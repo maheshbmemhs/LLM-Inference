@@ -1,4 +1,5 @@
 """Streamlit client. Background streams never call Streamlit APIs or retain history prompts."""
+import hashlib
 import json
 import os
 import queue
@@ -81,7 +82,17 @@ def milliseconds(value):
 
 def continue_conversation(conversation_id):
     st.session_state["playground_conversation"] = conversation_id
+    st.session_state["run"] = None
     st.session_state["navigation_page"] = "Playground"
+
+
+def clear_response():
+    st.session_state["run"] = None
+
+
+def new_conversation():
+    st.session_state["playground_conversation"] = None
+    clear_response()
 
 
 def render_trace(trace, include_candidates=True):
@@ -195,6 +206,22 @@ with st.sidebar:
         if created_api_key:
             st.code(created_api_key)
 
+key_identity = hashlib.sha256(api_key.encode()).hexdigest() if api_key else None
+if st.session_state.get("conversation_key_identity") != key_identity:
+    old_run = st.session_state.get("run")
+    if old_run:
+        old_run["stop"].set()
+    st.session_state["run"] = None
+    st.session_state["playground_conversation"] = None
+    st.session_state.pop("pending_conversation", None)
+    st.session_state.pop("conversation_before", None)
+    st.session_state.pop("history_before", None)
+    st.session_state.pop("playground_prompt", None)
+    st.session_state["conversation_key_identity"] = key_identity
+
+if "pending_conversation" in st.session_state:
+    st.session_state["playground_conversation"] = st.session_state.pop("pending_conversation")
+
 try:
     catalog = models()
 except (httpx.HTTPError, ValueError):
@@ -223,18 +250,25 @@ if page == "Playground":
         st.subheader("Request playground")
         st.caption("Chat completions stream from the configured model.")
         model = st.selectbox("Model", [m["id"] for m in catalog["models"]])
-        prompt = st.text_area("Prompt", "Explain how distributed systems coordinate independent workers.", height=180)
+        prompt = st.text_area("Prompt", "Explain how distributed systems coordinate independent workers.",
+                              height=180, key="playground_prompt")
         a, b = st.columns(2)
         max_output = next(m["max_output_tokens"] for m in catalog["models"] if m["id"] == model)
         maximum = a.number_input("Max output tokens", 1, max_output, min(512, max_output))
         temperature = b.number_input("Temperature", 0.0, 2.0, 0.7, step=0.1)
         conversation_id = None
+        conversation_available = True
+        transcript = None
+        current_run = st.session_state.run
+        active = current_run is not None and current_run["status"] in ("queued", "executing")
         if api_key:
             try:
-                history = get("/v1/history", api_key, params={"limit": 50})["items"]
-                conversations = list(dict.fromkeys(
-                    item["conversation_id"] for item in history if item.get("conversation_id")
-                ))
+                cursor = st.session_state.get("conversation_before")
+                conversation_page = get(
+                    "/v1/conversations", api_key,
+                    params={"limit": 50, **({"before": cursor} if cursor else {})},
+                )
+                conversations = [item["id"] for item in conversation_page["items"]]
                 selected_conversation = st.session_state.get("playground_conversation")
                 if selected_conversation and selected_conversation not in conversations:
                     get(f"/v1/conversations/{selected_conversation}", api_key)
@@ -242,17 +276,40 @@ if page == "Playground":
             except httpx.HTTPStatusError as exc:
                 st.error(api_error(exc.response))
                 conversations = []
+                conversation_available = False
             except (httpx.HTTPError, ValueError, KeyError):
                 st.error("Conversations are unavailable. Check the key and service, then retry.")
                 conversations = []
+                conversation_available = False
             options = [None, *conversations]
             conversation_id = st.selectbox(
                 "Conversation",
                 options,
                 format_func=lambda value: "New conversation" if value is None else value,
                 key="playground_conversation",
+                on_change=clear_response,
+                disabled=active or not conversation_available,
             )
-        if st.button("▶ Run inference", type="primary", use_container_width=True):
+            st.button("Start new conversation", on_click=new_conversation, disabled=active)
+            if conversation_available and conversation_page.get("next_before"):
+                if st.button("Older conversations", disabled=active):
+                    st.session_state["conversation_before"] = conversation_page["next_before"]
+                    st.rerun()
+            if conversation_available and cursor:
+                if st.button("Newest conversations", disabled=active):
+                    st.session_state.pop("conversation_before", None)
+                    st.rerun()
+            if conversation_id and conversation_available:
+                try:
+                    transcript = get(f"/v1/conversations/{conversation_id}", api_key)
+                except httpx.HTTPStatusError as exc:
+                    st.error(api_error(exc.response))
+                    conversation_available = False
+                except (httpx.HTTPError, ValueError, KeyError):
+                    st.error("Conversation is unavailable. Check the key and service, then retry.")
+                    conversation_available = False
+        if st.button("▶ Run inference", type="primary", use_container_width=True,
+                     disabled=not conversation_available):
             previous = st.session_state.run
             if previous and previous["status"] in ("queued", "executing"):
                 st.warning("Cancel or finish the current request first.")
@@ -288,12 +345,16 @@ if page == "Playground":
             st.caption("Run a prompt to see streamed output and its routing trace.")
             st.markdown('<div class="formula">TTFT = queue + lookup + transfer + prefill + overhead</div>', unsafe_allow_html=True)
             return
+        refresh = False
         while not run["events"].empty():
             event, data = run["events"].get_nowait()
             if run["stop"].is_set():
                 continue
             if event == "accepted":
                 run.update(id=data["id"], conversation_id=data.get("conversation_id") or run.get("conversation_id"))
+                if run["conversation_id"] and run["conversation_id"] != conversation_id:
+                    st.session_state["pending_conversation"] = run["conversation_id"]
+                    refresh = True
             elif event == "metadata":
                 run.update(trace=data, status="executing")
             elif event == "running":
@@ -302,10 +363,15 @@ if page == "Playground":
                 run["text"] += data["text"]
             elif event == "complete":
                 run["status"] = "completed"
+                refresh = bool(run.get("conversation_id"))
             elif event == "error":
                 run.update(error=data["message"], status="failed")
+                refresh = bool(run.get("conversation_id"))
             elif event == "closed" and run["status"] in ("queued", "executing"):
                 run.update(error="Stream ended before completion", status="failed")
+                refresh = bool(run.get("conversation_id"))
+        if refresh:
+            st.rerun()
         st.subheader("Response")
         st.caption(run["status"].upper())
         if run.get("conversation_id"):
@@ -321,6 +387,7 @@ if page == "Playground":
                     if cancelled.is_success:
                         run["stop"].set()
                         run.update(status="cancelled")
+                        st.rerun()
                     else:
                         st.error(api_error(cancelled))
                 except httpx.HTTPError:
@@ -335,6 +402,17 @@ if page == "Playground":
         if run["trace"]:
             render_trace(run["trace"])
     with right, st.container(border=True):
+        if transcript is not None:
+            st.subheader("Conversation")
+            st.caption(f"Active conversation {conversation_id}")
+            for turn in transcript["turns"]:
+                st.markdown("**User**")
+                st.text(turn["user_message"])
+                if turn["assistant_message"] is not None:
+                    st.markdown("**Assistant**")
+                    st.text(turn["assistant_message"])
+                else:
+                    st.caption(f"Turn {turn['status']}")
         live_result()
 else:
     @st.fragment(run_every="2s")

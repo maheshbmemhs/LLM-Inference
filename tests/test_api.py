@@ -4,8 +4,10 @@ import time
 
 import httpx
 import pytest
+from sqlalchemy import select
 
 from inference.gateway import Gateway, app
+from inference.persistence import Conversation, ConversationTurn, utcnow
 
 
 def configure_users(monkeypatch):
@@ -328,6 +330,45 @@ async def test_conversation_retains_initial_multi_message_context(setup):
     )
 
 
+async def test_conversation_context_survives_gateway_restart(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Restart")
+    headers = auth_headers(user["api_key"])
+    first = await client.post("/v1/chat/completions", headers=headers, json={
+        "model": body["model"], "max_tokens": 1,
+        "messages": [{"role": "user", "content": "before restart"}],
+    })
+    cid = first.headers["x-conversation-id"]
+    restarted = Gateway()
+    restarted.registry = g.registry
+    seen = []
+
+    async def worker(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ready": True})
+        seen.append(json.loads(request.content)["prompt"])
+        return httpx.Response(200, text='event: end\ndata: {"finish_reason": "stop"}\n\n')
+
+    await restarted.client.aclose()
+    restarted.client = httpx.AsyncClient(transport=httpx.MockTransport(worker))
+    await restarted.db.recover_interrupted_requests()
+    app.state.gateway = restarted
+    dispatcher = asyncio.create_task(restarted.dispatch())
+    try:
+        response = await client.post("/v1/chat/completions", headers=headers, json={
+            "model": body["model"], "max_tokens": 1, "conversation_id": cid,
+            "messages": [{"role": "user", "content": "after restart"}],
+        })
+        assert response.status_code == 200
+        assert seen == ["user: before restart\nassistant: test \nuser: after restart"]
+    finally:
+        app.state.gateway = g
+        dispatcher.cancel()
+        await asyncio.gather(dispatcher, return_exceptions=True)
+        await restarted.client.aclose()
+        await restarted.db.close()
+
+
 async def test_contract_models_and_anonymous_conversation_auth(setup):
     _, client, body = setup
     models = (await client.get("/v1/models")).json()
@@ -393,6 +434,248 @@ async def test_concurrent_conversation_turns_admit_only_one(setup):
     assert "x-request-id" not in rejected.headers
     conversation = await client.get(f"/v1/conversations/{conversation_id}", headers=headers)
     assert len(conversation.json()["turns"]) == 2
+
+
+async def test_conversation_list_paging_restart_and_isolation(setup):
+    g, client, _ = setup
+    owner = await create_test_user(client, "List owner")
+    other = await create_test_user(client, "List other")
+    now = utcnow()
+    async with g.db.sessions() as session:
+        async with session.begin():
+            session.add_all([
+                Conversation(id=f"conversation-{i:03}", user_id=owner["user_id"],
+                             created_at=now, updated_at=now)
+                for i in range(65)
+            ])
+            session.add(Conversation(id="foreign", user_id=other["user_id"],
+                                     created_at=now, updated_at=now))
+    headers = auth_headers(owner["api_key"])
+    ids = []
+    before = None
+    for _ in range(4):
+        response = await client.get("/v1/conversations", headers=headers, params={
+            "limit": 20, **({"before": before} if before else {}),
+        })
+        assert response.status_code == 200
+        page = response.json()
+        ids.extend(item["id"] for item in page["items"])
+        before = page["next_before"]
+    assert before is None
+    assert ids == [f"conversation-{i:03}" for i in reversed(range(65))]
+    assert (await client.get("/v1/conversations")).status_code == 401
+    foreign = await client.get("/v1/conversations", headers=headers, params={"before": "foreign"})
+    missing = await client.get("/v1/conversations", headers=headers, params={"before": "missing"})
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.content == missing.content
+    restarted = Gateway()
+    try:
+        app.state.gateway = restarted
+        restored = await client.get("/v1/conversations", headers=headers, params={"limit": 200})
+        assert [item["id"] for item in restored.json()["items"]] == ids
+    finally:
+        app.state.gateway = g
+        await restarted.client.aclose()
+        await restarted.db.close()
+
+
+async def test_failed_and_cancelled_turns_are_not_replayed(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Failures")
+    headers = auth_headers(user["api_key"])
+    seen = []
+    blocked = asyncio.Event()
+
+    async def worker(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ready": True})
+        prompt = json.loads(request.content)["prompt"]
+        seen.append(prompt)
+        if "first failure" in prompt:
+            return httpx.Response(200, text='event: token\ndata: {"text": "partial"}\n\n')
+        if "cancel this" in prompt:
+            blocked.set()
+            await asyncio.Event().wait()
+        return httpx.Response(200, text=(
+            'event: token\ndata: {"text": "answer", "tokens": 1}\n\n'
+            'event: end\ndata: {"finish_reason": "stop"}\n\n'
+        ))
+
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(worker))
+    first = await client.post("/v1/chat/completions", headers=headers, json={
+        "model": body["model"], "max_tokens": 1, "messages": [
+            {"role": "system", "content": "Keep this instruction"},
+            {"role": "user", "content": "first failure"},
+        ],
+    })
+    cid = first.headers["x-conversation-id"]
+    turn = {"model": body["model"], "max_tokens": 1, "conversation_id": cid}
+    pending = asyncio.create_task(client.post(
+        "/v1/chat/completions", headers={**headers, "X-Request-ID": "cancel-turn"},
+        json={**turn, "messages": [{"role": "user", "content": "cancel this"}]},
+    ))
+    await asyncio.wait_for(blocked.wait(), 2)
+    assert (await client.post("/v1/requests/cancel-turn/cancel", headers=headers)).status_code == 200
+    await asyncio.wait_for(pending, 2)
+    last = await client.post("/v1/chat/completions", headers=headers, json={
+        **turn, "messages": [{"role": "user", "content": "try again"}],
+    })
+    assert last.status_code == 200
+    assert seen[-1] == "system: Keep this instruction\nuser: try again"
+    turns = (await client.get(f"/v1/conversations/{cid}", headers=headers)).json()["turns"]
+    assert [turn["status"] for turn in turns] == ["failed", "failed", "completed"]
+    assert [turn["assistant_message"] for turn in turns] == [None, None, "answer"]
+    detail = (await client.get("/v1/requests/cancel-turn", headers=headers)).json()
+    assert detail["error"]["code"] == "cancelled"
+    await client.post("/v1/chat/completions", headers=headers, json={
+        **turn, "messages": [{"role": "user", "content": "follow up"}],
+    })
+    assert seen[-1] == (
+        "system: Keep this instruction\nuser: try again\n"
+        "assistant: answer\nuser: follow up"
+    )
+
+
+async def test_context_snapshot_is_rejected_if_another_turn_finishes_during_admission(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Snapshot")
+    headers = auth_headers(user["api_key"])
+    initial = await client.post("/v1/chat/completions", headers=headers, json={
+        "model": body["model"], "max_tokens": 1,
+        "messages": [{"role": "user", "content": "initial"}],
+    })
+    cid = initial.headers["x-conversation-id"]
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    checks = 0
+
+    async def worker(request):
+        nonlocal checks
+        if request.url.path == "/health":
+            checks += 1
+            if checks == 1:
+                waiting.set()
+                await release.wait()
+            return httpx.Response(200, json={"ready": True})
+        return httpx.Response(200, text='event: end\ndata: {"finish_reason": "stop"}\n\n')
+
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(worker))
+    turn = {"model": body["model"], "max_tokens": 1, "conversation_id": cid,
+            "messages": [{"role": "user", "content": "next"}]}
+    stale = asyncio.create_task(client.post("/v1/chat/completions", headers=headers, json=turn))
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert (await client.post("/v1/chat/completions", headers=headers, json=turn)).status_code == 200
+        release.set()
+        response = await asyncio.wait_for(stale, 2)
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "conversation_busy"
+        async with g.db.sessions() as session:
+            turns = (await session.execute(select(ConversationTurn).where(
+                ConversationTurn.conversation_id == cid))).scalars().all()
+            assert len(turns) == 2
+    finally:
+        release.set()
+        if not stale.done():
+            stale.cancel()
+            await asyncio.gather(stale, return_exceptions=True)
+
+
+async def test_conversation_ownership_for_read_and_continue(setup):
+    _, client, body = setup
+    owner = await create_test_user(client, "Conversation owner")
+    other = await create_test_user(client, "Conversation other")
+    first = await client.post("/v1/chat/completions", headers=auth_headers(owner["api_key"]), json={
+        "model": body["model"], "max_tokens": 1,
+        "messages": [{"role": "user", "content": "private"}],
+    })
+    cid = first.headers["x-conversation-id"]
+    headers = auth_headers(other["api_key"])
+    foreign = await client.get(f"/v1/conversations/{cid}", headers=headers)
+    missing = await client.get("/v1/conversations/missing", headers=headers)
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.content == missing.content
+    payload = {"model": body["model"], "messages": [{"role": "user", "content": "intrude"}]}
+    foreign = await client.post("/v1/chat/completions", headers=headers, json={**payload, "conversation_id": cid})
+    missing = await client.post("/v1/chat/completions", headers=headers, json={**payload, "conversation_id": "missing"})
+    assert foreign.status_code == missing.status_code == 404
+    assert foreign.content == missing.content
+
+
+async def test_authenticated_disconnect_finishes_and_persists_conversation(setup):
+    g, client, body = setup
+    user = await create_test_user(client, "Disconnected")
+    release = asyncio.Event()
+    headers_sent = asyncio.Event()
+    disconnect = asyncio.Event()
+    received = []
+
+    async def worker(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"ready": True})
+        await release.wait()
+        return httpx.Response(200, text=(
+            'event: token\ndata: {"text": "saved answer", "tokens": 1}\n\n'
+            'event: end\ndata: {"finish_reason": "stop"}\n\n'
+        ))
+
+    await g.client.aclose()
+    g.client = httpx.AsyncClient(transport=httpx.MockTransport(worker))
+    payload = json.dumps({
+        "model": body["model"], "max_tokens": 1, "stream": True,
+        "messages": [{"role": "user", "content": "save this"}],
+    }).encode()
+    sent_request = False
+
+    async def receive():
+        nonlocal sent_request
+        if not sent_request:
+            sent_request = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        received.append(message)
+        if message["type"] == "http.response.start":
+            headers_sent.set()
+
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+        "method": "POST", "scheme": "http", "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions", "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"authorization", f"Bearer {user['api_key']}".encode()),
+        ],
+        "client": ("127.0.0.1", 1), "server": ("test", 80),
+    }
+    task = asyncio.create_task(app(scope, receive, send))
+    try:
+        await asyncio.wait_for(headers_sent.wait(), 2)
+        headers = dict(next(item for item in received if item["type"] == "http.response.start")["headers"])
+        rid = headers[b"x-request-id"].decode()
+        cid = headers[b"x-conversation-id"].decode()
+        disconnect.set()
+        await asyncio.wait_for(task, 2)
+        release.set()
+        for _ in range(100):
+            detail = (await client.get(f"/v1/requests/{rid}", headers=auth_headers(user["api_key"]))).json()
+            if detail["status"] == "completed":
+                break
+            await asyncio.sleep(.01)
+        assert detail["status"] == "completed"
+        assert detail["result"]["content"] == "saved answer"
+        conversation = (await client.get(f"/v1/conversations/{cid}", headers=auth_headers(user["api_key"]))).json()
+        assert conversation["turns"][0]["assistant_message"] == "saved answer"
+    finally:
+        disconnect.set()
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_anonymous_chat_is_not_persisted_or_exposed(setup):
