@@ -1071,14 +1071,23 @@ async def history(request: Request, limit: int = 50, before: str | None = None):
 
 
 @app.get("/v1/conversations")
-async def list_conversations(request: Request, limit: int = 50, before: str | None = None):
+async def list_conversations(
+    request: Request, limit: int = 50, before: str | None = None, include: str | None = None,
+):
     principal = await authenticate(request)
     if principal.user_id is None:
         raise_api_error(401, "unauthorized", "A user API key is required")
     if not 1 <= limit <= 200:
         _chat_error(400, "invalid_request", "limit must be between 1 and 200")
     async with request.app.state.gateway.db.sessions() as session:
-        query = select(Conversation).where(Conversation.user_id == principal.user_id)
+        first_prompt = (
+            select(func.substr(ConversationTurn.user_message, 1, 100))
+            .where(ConversationTurn.conversation_id == Conversation.id)
+            .order_by(ConversationTurn.turn_index)
+            .limit(1)
+            .scalar_subquery()
+        )
+        query = select(Conversation, first_prompt).where(Conversation.user_id == principal.user_id)
         if before is not None:
             cursor = await session.scalar(
                 select(Conversation).where(
@@ -1088,21 +1097,36 @@ async def list_conversations(request: Request, limit: int = 50, before: str | No
             if cursor is None:
                 _chat_error(404, "not_found", "Conversation not found")
             query = query.where(
-                (Conversation.created_at < cursor.created_at)
-                | ((Conversation.created_at == cursor.created_at) & (Conversation.id < cursor.id))
+                (Conversation.updated_at < cursor.updated_at)
+                | ((Conversation.updated_at == cursor.updated_at) & (Conversation.id < cursor.id))
             )
         conversations = (await session.execute(
-            query.order_by(Conversation.created_at.desc(), Conversation.id.desc()).limit(limit + 1)
-        )).scalars().all()
+            query.order_by(Conversation.updated_at.desc(), Conversation.id.desc()).limit(limit + 1)
+        )).all()
+        selected = None
+        if include is not None:
+            selected = (await session.execute(
+                select(Conversation, first_prompt).where(
+                    Conversation.user_id == principal.user_id, Conversation.id == include,
+                )
+            )).one_or_none()
+            if selected is None:
+                _chat_error(404, "not_found", "Conversation not found")
     has_more = len(conversations) > limit
     conversations = conversations[:limit]
-    return {
-        "items": [
-            {"id": conversation.id, "created_at": timestamp(conversation.created_at)}
-            for conversation in conversations
-        ],
-        "next_before": conversations[-1].id if has_more else None,
+
+    def summary(row):
+        conversation, preview = row
+        return {"id": conversation.id, "created_at": timestamp(conversation.created_at),
+                "updated_at": timestamp(conversation.updated_at), "preview": preview}
+
+    response = {
+        "items": [summary(row) for row in conversations],
+        "next_before": conversations[-1][0].id if has_more else None,
     }
+    if selected is not None:
+        response["selected"] = summary(selected)
+    return response
 
 
 @app.get("/v1/conversations/{conversation_id}")

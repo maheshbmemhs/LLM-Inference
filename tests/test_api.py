@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -459,6 +460,7 @@ async def test_conversation_list_paging_restart_and_isolation(setup):
         })
         assert response.status_code == 200
         page = response.json()
+        assert all(item["preview"] is None for item in page["items"])
         ids.extend(item["id"] for item in page["items"])
         before = page["next_before"]
     assert before is None
@@ -477,6 +479,70 @@ async def test_conversation_list_paging_restart_and_isolation(setup):
         app.state.gateway = g
         await restarted.client.aclose()
         await restarted.db.close()
+
+
+async def test_conversation_list_previews_and_updated_order_with_ties(setup):
+    g, client, body = setup
+    owner = await create_test_user(client, "Preview owner")
+    other = await create_test_user(client, "Preview other")
+    headers = auth_headers(owner["api_key"])
+    prompts = ["old " + "x" * 150, "middle prompt", "newest prompt"]
+    ids = []
+    for prompt in prompts:
+        response = await client.post("/v1/chat/completions", headers=headers, json={
+            "model": body["model"], "max_tokens": 1,
+            "messages": [{"role": "user", "content": prompt}],
+        })
+        ids.append(response.headers["x-conversation-id"])
+    foreign = await client.post("/v1/chat/completions", headers=auth_headers(other["api_key"]), json={
+        "model": body["model"], "max_tokens": 1,
+        "messages": [{"role": "user", "content": "foreign secret"}],
+    })
+    # Continuing an older conversation moves it to the front without changing its preview.
+    before = (await client.get("/v1/conversations", headers=headers)).json()["items"]
+    assert [item["id"] for item in before] == list(reversed(ids))
+    continuation = await client.post("/v1/chat/completions", headers=headers, json={
+        "model": body["model"], "max_tokens": 1, "conversation_id": ids[0],
+        "messages": [{"role": "user", "content": "follow up"}],
+    })
+    assert continuation.status_code == 200
+    after = (await client.get("/v1/conversations", headers=headers)).json()["items"]
+    assert after[0]["id"] == ids[0]
+    assert after[0]["preview"] == prompts[0][:100]
+    now = utcnow()
+    async with g.db.sessions() as session:
+        async with session.begin():
+            (await session.get(Conversation, ids[0])).updated_at = now + timedelta(seconds=1)
+            for cid in ids[1:]:
+                (await session.get(Conversation, cid)).updated_at = now
+    items = []
+    before = None
+    while True:
+        response = await client.get("/v1/conversations", headers=headers, params={
+            "limit": 1, **({"before": before} if before else {}),
+        })
+        assert response.status_code == 200
+        page = response.json()
+        items.extend(page["items"])
+        before = page["next_before"]
+        if before is None:
+            break
+    assert [item["id"] for item in items] == [ids[0], *sorted(ids[1:], reverse=True)]
+    assert items[0]["preview"] == prompts[0][:100]
+    assert items[0]["updated_at"] > items[1]["updated_at"]
+    assert all(item["id"] != foreign.headers["x-conversation-id"] for item in items)
+    assert "foreign secret" not in str(items)
+    included = await client.get("/v1/conversations", headers=headers, params={
+        "limit": 1, "include": ids[2],
+    })
+    assert included.json()["selected"]["preview"] == prompts[2]
+    assert included.json()["selected"]["updated_at"]
+    hidden = await client.get("/v1/conversations", headers=headers, params={
+        "include": foreign.headers["x-conversation-id"],
+    })
+    missing = await client.get("/v1/conversations", headers=headers, params={"include": "missing"})
+    assert hidden.status_code == missing.status_code == 404
+    assert hidden.content == missing.content
 
 
 async def test_failed_and_cancelled_turns_are_not_replayed(setup):
