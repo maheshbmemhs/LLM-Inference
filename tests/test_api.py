@@ -377,6 +377,9 @@ async def test_contract_models_and_anonymous_conversation_auth(setup):
     assert models["data"] == [
         {"id": body["model"], "object": "model", "owned_by": "inference"}
     ]
+    detailed = (await client.get("/v1/models?details=true")).json()["data"][0]
+    assert detailed["max_output_tokens"] == 1024
+    assert detailed["context_limit"] == 4096
     response = await client.post(
         "/v1/chat/completions",
         json={
@@ -399,6 +402,50 @@ async def test_contract_models_and_anonymous_conversation_auth(setup):
     missing = await client.post("/v1/chat/completions", json={"messages": []})
     assert missing.status_code == 400
     assert missing.json()["error"]["code"] == "invalid_request"
+
+
+async def test_chat_slo_routing_stream_and_admin_only_traces(setup):
+    gateway, client, body = setup
+    user = await create_test_user(client, "Routing user")
+    headers = auth_headers(user["api_key"])
+    payload = {
+        "model": body["model"],
+        "messages": [{"role": "user", "content": "short prompt"}],
+        "max_tokens": 2,
+        "stream": True,
+        "slo": {"ttft_ms": 123, "tpot_ms": 17},
+        "include_routing_metadata": True,
+    }
+    response = await client.post("/v1/chat/completions", json=payload, headers=headers)
+    assert response.status_code == 200
+    assert "event: routing\n" in response.text
+    assert "data: [DONE]" in response.text
+    record = gateway.requests[response.headers["x-request-id"]]
+    assert record["slo"] == payload["slo"]
+    assert record["selected"]["replica_id"] == "r1"
+    assert "parts_ms" in record["selected"]
+
+    assert "requests" not in (await client.get("/v1/dashboard")).json()
+    assert (await client.get("/v1/admin/dashboard")).status_code == 401
+    assert (await client.get("/v1/admin/dashboard", headers=headers)).status_code == 403
+    admin = await client.get("/v1/admin/dashboard", headers=auth_headers("test-admin-key"))
+    assert admin.status_code == 200
+    assert admin.json()["requests"][0]["id"] == record["id"]
+    assert "prompt" not in admin.json()["requests"][0]
+    assert "output" not in admin.json()["requests"][0]
+
+    ordinary = await client.post("/v1/chat/completions", json={
+        "model": body["model"], "messages": [{"role": "user", "content": "hello"}],
+        "max_tokens": 2, "stream": True,
+    })
+    assert ordinary.status_code == 200
+    assert "event: routing" not in ordinary.text
+    assert len((await client.get("/v1/admin/dashboard", headers=auth_headers("test-admin-key"))).json()["requests"]) == 1
+
+    invalid = await client.post("/v1/chat/completions", json={
+        **payload, "slo": {"ttft_ms": -1, "tpot_ms": 17},
+    })
+    assert invalid.status_code == 400
 
 
 async def test_concurrent_conversation_turns_admit_only_one(setup):

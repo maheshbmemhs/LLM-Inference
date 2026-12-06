@@ -14,6 +14,8 @@ def fake_get(url, **kwargs):
                 'replicas':[{'id':'r1','node':'sim-node-1','model':'Qwen','profile':'simulated-gpu',
                              'state':'ready','active':0,'telemetry_stale':False}],
                 'events':[]}
+        if url.endswith('/v1/admin/dashboard'):
+            body['requests'] = []
     return httpx.Response(200,json=body,request=httpx.Request('GET',url))
 
 
@@ -33,6 +35,17 @@ def test_playground_and_dashboard_render_without_browser():
         assert any(header.value == 'Serving capacity' for header in app.subheader)
 
 
+def test_slo_inputs_and_admin_dashboard_visibility():
+    with patch('httpx.get', side_effect=fake_get):
+        app = AppTest.from_file('ui/app.py', default_timeout=10).run()
+        assert not any('Request inspection · admin' == header.value for header in app.subheader)
+        next(field for field in app.text_input if field.label == 'Admin API key').set_value('admin-key').run()
+        assert any('Request inspection · admin' == header.value for header in app.subheader)
+        app.radio[0].set_value('Playground').run()
+        labels = {widget.label for widget in app.number_input}
+        assert {'TTFT target · ms', 'TPOT target · ms', 'Max output tokens'} <= labels
+
+
 def test_blank_prompt_validation():
     with patch('httpx.get',side_effect=fake_get):
         app = AppTest.from_file('ui/app.py', default_timeout=10).run()
@@ -43,7 +56,7 @@ def test_blank_prompt_validation():
         assert any('Enter a prompt' in error.value for error in app.error)
 
 
-def test_streamed_result_disables_unauthenticated_cancellation():
+def test_streamed_result_can_be_cancelled_by_anonymous_disconnect():
     import queue
     import threading
     with patch('httpx.get', side_effect=fake_get):
@@ -58,13 +71,12 @@ def test_streamed_result_disables_unauthenticated_cancellation():
         app.run()
         assert not app.exception
         assert any('Real streamed output' in value.value for value in app.text)
-        assert not any('Cancel request' in button.label for button in app.button)
-        assert any('Cancellation requires authentication' in caption.value for caption in app.caption)
+        cancel_button = next(button for button in app.button if 'Cancel request' in button.label)
         with patch('httpx.post') as cancel:
-            app.run()
+            cancel_button.click().run()
         assert not cancel.called
-        assert not stop.is_set()
-        assert app.session_state['run']['status'] == 'executing'
+        assert stop.is_set()
+        assert app.session_state['run']['status'] == 'cancelled'
 
 
 def test_stream_error_is_visible():

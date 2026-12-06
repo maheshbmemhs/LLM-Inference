@@ -11,7 +11,7 @@ bash scripts/run_local.sh
 
 Open **http://127.0.0.1:8501**. API documentation: http://127.0.0.1:8000/docs. Wait for the dashboard to show one ready replica; first startup loads the model. Ctrl+C stops the services.
 
-The RTX 3050 6GB configuration uses FP16, a 2,048-token total context, at most 512 output tokens, and one active inference request. Additional requests wait in the gateway's EDF queue. One physical GPU means one real replica: the controller reports capacity pressure rather than inventing additional GPU capacity. The catalog and control plane retain support for additional models and GPU nodes.
+The RTX 3050 6GB configuration uses FP16, a 2,048-token total context, at most 2,000 output tokens, and one active inference request. A 2,000-token output fits only when the tokenized prompt, including its chat template, uses at most 48 tokens. Additional requests wait in the gateway's EDF queue. One physical GPU means one real replica: the controller reports capacity pressure rather than inventing additional GPU capacity. The catalog and control plane retain support for additional models and GPU nodes.
 
 This laptop configuration is separate from the shared System Contract v0.2 target. Measured runs must use the agreed Qwen3.5-9B or Qwen3.5-27B revision, tokenizer, dtype, and cloud GPU type. The contract's Qwen3.5-2B revision is development-only; the current local Qwen2.5 catalog and synthetic simulation are not evidence of contract or GPU conformance.
 
@@ -48,7 +48,7 @@ The repository slash becomes `--` in the model directory. The launcher requires 
 
 ## Behavior
 
-The playground accepts a prompt, model, output limit, temperature, and an optional conversation. Enter a user API key in the sidebar for private history, request details, conversation continuation, and owner-only cancellation. The first authenticated prompt starts a conversation; select a saved conversation to see its turns and continue it, or start a new one. Messages and the current streamed response appear together in a scrollable panel beside the composer. Starting a new conversation clears the draft; changing keys clears the selection, draft, and displayed response. The optional user-creation panel accepts an admin key as a masked input and shows a newly generated user key only after creation. Simulation mode is explicitly labeled synthetic and does not demonstrate model memory. The overview keeps aggregate metrics, replicas, telemetry freshness, and lifecycle events and adds the signed-in user's paginated request history.
+The playground accepts a prompt, model, output limit, temperature, TTFT and TPOT targets, and an optional conversation. Enter a user API key in the sidebar for private history, request details, conversation continuation, and owner-only cancellation. The first authenticated prompt starts a conversation; select a saved conversation to see its turns and continue it, or start a new one. Messages and the current streamed response appear together in a scrollable panel beside the composer, with the selected replica and predicted/observed latency trace. Starting a new conversation clears the draft; changing keys clears the selection, draft, and displayed response. The optional user-creation panel accepts an admin key as a masked input and shows a newly generated user key only after creation. Simulation mode is explicitly labeled synthetic and does not demonstrate model memory. The public overview keeps aggregate metrics, replicas, telemetry freshness, and lifecycle events and adds the signed-in user's paginated request history. Enter the admin key to inspect recent authenticated routing traces, latency charts, and cache estimates.
 
 For context, completed turns are replayed in order; failed, cancelled, and incomplete turns are omitted. If the initial turn fails, its system messages are retained, but its other messages are omitted. The contract supports the system, user, and assistant roles; it does not define a developer role.
 
@@ -81,20 +81,21 @@ curl -N http://127.0.0.1:8000/v1/infer \
   -d '{"model":"Qwen2.5-1.5B-Instruct","prompt":"Explain distributed systems","max_tokens":80,"slo":{"ttft_ms":500,"tpot_ms":50}}'
 ```
 
-- `GET /v1/models`: OpenAI-compatible model list.
-- `POST /v1/chat/completions`: OpenAI-compatible streaming and non-streaming chat responses. Authenticated requests are persisted and create or continue a conversation; anonymous requests are not persisted.
+- `GET /v1/models`: OpenAI-compatible model list. `?details=true` adds context and output limits for the playground.
+- `POST /v1/chat/completions`: OpenAI-compatible streaming and non-streaming chat responses. Authenticated requests are persisted and create or continue a conversation; anonymous requests are not persisted. Optional `slo: {ttft_ms, tpot_ms}` targets the EDF router; optional `include_routing_metadata: true` adds routing SSE events for the playground. Ordinary streams keep the contract chunk format.
 - `GET /v1/history`: authenticated, user-scoped request history with cursor pagination.
 - `GET /v1/conversations`: authenticated, user-scoped conversation list ordered by last accepted turn, newest first, with ID as a tie-breaker. Each item contains `id`, `created_at`, `updated_at`, and `preview` (up to 100 characters of the first prompt, or null). `limit` (default 50, maximum 200) and `before` (the previous page's `next_before` ID) page through `{"items": [...], "next_before": ...}`. Optional `include=<id>` adds a `selected` summary for an owned conversation, even outside the page; an unknown or foreign ID returns 404. Updates between pages can reorder conversations, so return to the newest page to see them.
 - `GET /v1/conversations/{id}`: authenticated conversation turns.
 - `POST /v1/infer`: legacy SSE metadata, token, completion, and error events. Anonymous requests or user Bearer keys are accepted. Queue saturation returns 429; no available worker within 30 seconds returns 503.
 - `GET /v1/dashboard`: public aggregate metrics, replicas, and operational events; no per-request details.
+- `GET /v1/admin/dashboard`: admin-key-only recent authenticated routing traces and aggregate dashboard data; no prompts or outputs.
 - `GET /v1/requests/{id}`: authenticated owner-only request status and result; anonymous requests are not readable.
 - `POST /v1/requests/{id}/cancel`: authenticated owner-only cancellation for active requests. Anonymous requests cannot be cancelled by request ID.
 - `/metrics`: Prometheus metrics on gateway, controller, and workers.
 
 ### API authentication and state storage
 
-The local development default stores authenticated users, hashed API keys, conversations, and owned inference requests in SQLite at `data/inference.db`; `INFERENCE_DB_PATH` changes that path. `INFERENCE_DATABASE_URL`, if set, must use `sqlite+aiosqlite`. SQLite uses WAL and a busy timeout, but this alone does not provide the required shared state service or cross-gateway fault recovery; those are not yet implemented or validated. Configure the admin credential with `GATEWAY_ADMIN_API_KEY`; the deployment must supply it and the API never returns it except for newly generated user keys.
+The local development default stores authenticated users, hashed API keys, conversations, and owned inference requests in SQLite at `data/inference.db`; `INFERENCE_DB_PATH` changes that path. `INFERENCE_DATABASE_URL`, if set, must use `sqlite+aiosqlite`. SQLite uses WAL and a busy timeout, but this alone does not provide the required shared state service or cross-gateway fault recovery; those are not yet implemented or validated. `scripts/run_local.sh` applies the migrations before startup. Set `GATEWAY_ADMIN_API_KEY` yourself, or let the launcher generate it once in the ignored, owner-readable `data/admin.key`. To create a user in Streamlit, read that file locally and enter its value in the masked admin field; the key is not printed in service logs. The API returns each new user key only once.
 
 Install the project dependencies, then run migrations before starting the gateway (from the repository root):
 

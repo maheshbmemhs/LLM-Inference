@@ -42,7 +42,7 @@ from ..persistence import (
 from .prediction import Predictor
 from .router import Router
 from .scheduler import EDFScheduler, Job
-from ..schemas import InferenceRequest
+from ..schemas import InferenceRequest, SLO
 from ..settings import catalog, model_path
 from ..events import sse
 
@@ -249,12 +249,14 @@ async def health(request: Request):
     return {"status": "ready"}
 
 @app.get("/v1/models")
-async def models(request: Request):
+async def models(request: Request, details: bool = False):
     g = request.app.state.gateway
     return JSONResponse({
         "object": "list",
         "data": [
-            {"id": model["id"], "object": "model", "owned_by": "inference"}
+            {"id": model["id"], "object": "model", "owned_by": "inference",
+             **({"context_limit": model["context_limit"],
+                 "max_output_tokens": model["max_output_tokens"]} if details else {})}
             for model in g.models.values()
         ],
     }, headers={"X-Inference-Mode": g.mode})
@@ -315,6 +317,7 @@ async def chat_completions(request: Request):
     temperature = body.get("temperature")
     top_p = body.get("top_p")
     seed = body.get("seed")
+    routing_metadata = body.get("include_routing_metadata", False)
     if not isinstance(stream, bool) or not isinstance(ignore_eos, bool):
         _chat_error(400, "invalid_request", "stream and ignore_eos must be booleans")
     if (
@@ -333,6 +336,12 @@ async def chat_completions(request: Request):
         _chat_error(400, "invalid_request", "top_p must be greater than 0 and at most 1")
     if seed is not None and (isinstance(seed, bool) or not isinstance(seed, int)):
         _chat_error(400, "invalid_request", "seed must be an integer")
+    if not isinstance(routing_metadata, bool) or (routing_metadata and not stream):
+        _chat_error(400, "invalid_request", "include_routing_metadata requires streaming")
+    try:
+        slo = SLO.model_validate(body.get("slo", {"ttft_ms": 300000, "tpot_ms": 30000}))
+    except ValueError:
+        _chat_error(400, "invalid_request", "slo requires positive ttft_ms and tpot_ms targets")
 
     principal = await authenticate(request, optional=True)
     conversation_id = body.get("conversation_id")
@@ -406,7 +415,7 @@ async def chat_completions(request: Request):
         model=model_id,
         prompt=prompt,
         max_tokens=max_tokens,
-        slo={"ttft_ms": 300000, "tpot_ms": 30000},
+        slo=slo,
     )
     request.state.contract_chat = True
     request.state.chat_conversation_id = conversation_id
@@ -457,6 +466,8 @@ async def chat_completions(request: Request):
                         item = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    if event_name in {"metadata", "complete"} and routing_metadata:
+                        yield f"event: routing\ndata: {json.dumps(item)}\n\n"
                     if event_name == "token":
                         if pending is not None:
                             yield chunk(pending, None)
@@ -983,6 +994,19 @@ async def dashboard(request: Request):
                         "pending_replicas": sum(r["state"] == "pending" for r in replicas),
                         "slo_attainment": g.counts["slo_met"] / g.counts["completed"] if g.counts["completed"] else None},
             "replicas": replicas, "events": g.registry["events"][-100:][::-1]}
+
+
+@app.get("/v1/admin/dashboard")
+async def admin_dashboard(request: Request):
+    principal = await authenticate(request)
+    if not principal.admin:
+        raise_api_error(403, "forbidden", "Admin key required")
+    gateway = request.app.state.gateway
+    overview = await dashboard(request)
+    # Only authenticated requests enter this bounded in-memory trace index.
+    # Prompts, outputs and API keys are never included in these records.
+    overview["requests"] = list(gateway.requests.values())[-1000:][::-1]
+    return overview
 
 
 @app.get("/v1/requests/{rid}")

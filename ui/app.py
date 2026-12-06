@@ -53,7 +53,7 @@ def get(path, api_key=None, params=None):
 
 @st.cache_data(ttl=10)
 def models():
-    response = httpx.get(API + "/v1/models", timeout=3)
+    response = httpx.get(API + "/v1/models", params={"details": "true"}, timeout=3)
     response.raise_for_status()
     body = response.json()
     if "models" in body:
@@ -61,7 +61,8 @@ def models():
     return {
         "mode": response.headers.get("X-Inference-Mode", "unknown"),
         "models": [
-            {"id": item["id"], "max_output_tokens": int(os.getenv("MAX_OUTPUT_TOKENS", "1024"))}
+            {"id": item["id"], "max_output_tokens": item.get("max_output_tokens", 1024),
+             "context_limit": item.get("context_limit")}
             for item in body.get("data", [])
         ],
     }
@@ -137,7 +138,18 @@ def render_trace(trace, include_candidates=True):
         st.error(trace["error"])
 
 
-def stream_request(payload, rid, events, stop, api_key):
+def close_stream(run):
+    run["stop"].set()
+    control = run.get("connection") or {}
+    lock = control.get("lock")
+    if lock is not None:
+        with lock:
+            response = control.get("response")
+            if response is not None:
+                response.close()
+
+
+def stream_request(payload, rid, events, stop, api_key, control):
     # One private queue per browser session. Only this active request contains prompt/output.
     try:
         headers = {"X-Request-ID": rid}
@@ -145,6 +157,10 @@ def stream_request(payload, rid, events, stop, api_key):
             headers["Authorization"] = f"Bearer {api_key}"
         with httpx.Client(timeout=httpx.Timeout(300, connect=5)) as client:
             with client.stream("POST", API + "/v1/chat/completions", json=payload, headers=headers) as response:
+                with control["lock"]:
+                    control["response"] = response
+                    if stop.is_set():
+                        response.close()
                 if not response.is_success:
                     response.read()
                     raise RuntimeError(api_error(response))
@@ -170,7 +186,9 @@ def stream_request(payload, rid, events, stop, api_key):
                             events.put(("complete", {}))
                             break
                         item = json.loads(value)
-                        if event == "message" and "choices" in item:
+                        if event == "routing":
+                            events.put(("routing", item))
+                        elif event == "message" and "choices" in item:
                             events.put(("running", {"id": rid}))
                             choice = item["choices"][0]
                             delta = choice.get("delta", {})
@@ -180,10 +198,13 @@ def stream_request(payload, rid, events, stop, api_key):
                             events.put(("error", item["error"]))
                         else:
                             events.put((event, item))
+                        event = "message"
     except Exception as exc:
         if not stop.is_set():
             events.put(("error", {"message": str(exc)}))
     finally:
+        with control["lock"]:
+            control["response"] = None
         events.put(("closed", {}))
 
 
@@ -268,10 +289,12 @@ if page == "Playground":
         model = st.selectbox("Model", [m["id"] for m in catalog["models"]])
         prompt = st.text_area("Prompt", "Explain how distributed systems coordinate independent workers.",
                               height=180, key="playground_prompt")
-        a, b = st.columns(2)
+        a, b, c, d = st.columns(4)
         max_output = next(m["max_output_tokens"] for m in catalog["models"] if m["id"] == model)
         maximum = a.number_input("Max output tokens", 1, max_output, min(512, max_output))
         temperature = b.number_input("Temperature", 0.0, 2.0, 0.7, step=0.1)
+        ttft = c.number_input("TTFT target · ms", 1, 300000, 500)
+        tpot = d.number_input("TPOT target · ms", 1, 30000, 50)
         conversation_id = None
         conversation_available = True
         transcript = None
@@ -359,7 +382,7 @@ if page == "Playground":
                 run = {
                     "id": rid, "events": events, "stop": stop, "status": "queued",
                     "text": "", "trace": None, "error": None, "conversation_id": conversation_id,
-                    "prompt": prompt,
+                    "prompt": prompt, "connection": {"lock": threading.Lock(), "response": None},
                 }
                 st.session_state.run = run
                 payload = {
@@ -368,12 +391,14 @@ if page == "Playground":
                     "max_tokens": maximum,
                     "temperature": temperature,
                     "stream": True,
+                    "slo": {"ttft_ms": ttft, "tpot_ms": tpot},
+                    "include_routing_metadata": True,
                 }
                 if conversation_id:
                     payload["conversation_id"] = conversation_id
                 threading.Thread(
                     target=stream_request,
-                    args=(payload, rid, events, stop, api_key),
+                    args=(payload, rid, events, stop, api_key, run["connection"]),
                     daemon=True,
                 ).start()
 
@@ -390,7 +415,7 @@ if page == "Playground":
                 if run["conversation_id"] and run["conversation_id"] != conversation_id:
                     st.session_state["pending_conversation"] = run["conversation_id"]
                     refresh = True
-            elif event == "metadata":
+            elif event in ("metadata", "routing"):
                 run.update(trace=data, status="executing")
             elif event == "running":
                 run["status"] = "executing"
@@ -449,24 +474,27 @@ if page == "Playground":
         if not show_run:
             return
         st.caption(run["status"].upper())
-        if run["status"] in ("queued", "executing") and api_key:
+        if run["status"] in ("queued", "executing"):
             if st.button("Cancel request", key="cancel_request"):
-                try:
-                    cancelled = httpx.post(
-                        API + f"/v1/requests/{run['id']}/cancel",
-                        headers={"Authorization": f"Bearer {api_key}"},
-                        timeout=5,
-                    )
-                    if cancelled.is_success:
-                        run["stop"].set()
-                        run.update(status="cancelled")
-                        st.rerun()
-                    else:
-                        st.error(api_error(cancelled))
-                except httpx.HTTPError:
-                    st.error("Could not reach the request service.")
-        elif run["status"] in ("queued", "executing"):
-            st.caption("Cancellation requires authentication; sign in with a user API key.")
+                if api_key:
+                    try:
+                        cancelled = httpx.post(
+                            API + f"/v1/requests/{run['id']}/cancel",
+                            headers={"Authorization": f"Bearer {api_key}"},
+                            timeout=5,
+                        )
+                        if not cancelled.is_success:
+                            st.error(api_error(cancelled))
+                        else:
+                            close_stream(run)
+                            run.update(status="cancelled")
+                            st.rerun()
+                    except httpx.HTTPError:
+                        st.error("Could not reach the request service.")
+                else:
+                    close_stream(run)
+                    run.update(status="cancelled")
+                    st.rerun()
         if run["error"]:
             st.error(run["error"])
         if run["trace"]:
@@ -481,6 +509,14 @@ else:
         except (httpx.HTTPError, ValueError):
             st.warning("Overview temporarily unavailable; retrying.")
             return
+        admin_snapshot = None
+        if admin_key.strip():
+            try:
+                admin_snapshot = get("/v1/admin/dashboard", admin_key.strip())
+            except httpx.HTTPStatusError as exc:
+                st.error(f"Admin dashboard: {api_error(exc.response)}")
+            except (httpx.HTTPError, ValueError):
+                st.error("Admin dashboard is unavailable.")
 
         metrics = snapshot["metrics"]
         replicas = snapshot.get("replicas", [])
@@ -514,7 +550,23 @@ else:
         latency, fleet = st.columns([1.35, 1], gap="large")
         with latency, st.container(border=True):
             st.subheader("Latency at a glance")
-            st.caption("Per-request latency comparisons and traces are hidden from the public dashboard.")
+            if admin_snapshot is None:
+                st.caption("Enter the admin key to inspect request latency and cache reuse.")
+            else:
+                completed = [r for r in reversed(admin_snapshot["requests"])
+                             if r.get("status") == "completed" and r.get("selected")][-30:]
+                if completed:
+                    st.line_chart(pd.DataFrame({
+                        "Predicted TTFT": [r["selected"]["ttft_ms"] for r in completed],
+                        "Observed TTFT": [r.get("actual_ttft_ms") for r in completed],
+                    }))
+                    st.caption("Cache reuse · tokens")
+                    st.bar_chart(pd.DataFrame({
+                        "Predicted reusable": [r["selected"].get("cached_tokens", 0) for r in completed],
+                        "Observed cached": [r.get("observed_cached_tokens") or 0 for r in completed],
+                    }))
+                else:
+                    st.caption("No completed authenticated requests in the recent trace window.")
 
         with fleet, st.container(border=True):
             st.subheader("Serving capacity")
@@ -598,14 +650,29 @@ else:
                     st.error("History is unavailable. Check the key and service, then retry.")
 
         with activity, st.container(border=True):
-            st.subheader("Recent activity")
+            st.subheader("Scaling timeline")
             if events:
-                for event in events[:6]:
+                for event in events[:30]:
                     when = datetime.fromtimestamp(event["timestamp"]).strftime("%H:%M:%S")
                     st.caption(f"{when} · {event.get('kind', 'event').replace('_', ' ').title()}")
                     st.write(event.get("message", ""))
+                    st.caption(event.get("replica_id", "") +
+                               (f" · desired {event['desired']}" if "desired" in event else ""))
             else:
                 st.caption("Scaling and controller events will appear here.")
+
+        if admin_snapshot is not None:
+            with st.container(border=True):
+                st.subheader("Request inspection · admin")
+                st.caption("Recent authenticated requests only. Prompts and outputs are excluded.")
+                traces = admin_snapshot["requests"]
+                if traces:
+                    by_id = {trace["id"]: trace for trace in traces}
+                    selected_id = st.selectbox("Request trace", list(by_id), key="admin_inspect",
+                                               format_func=lambda value: value[:12])
+                    render_trace(by_id[selected_id])
+                else:
+                    st.caption("No recent authenticated request traces.")
 
         st.caption(
             f"Auto-refreshes every 2 seconds · last updated "
