@@ -47,7 +47,7 @@ async def benchmark(args):
             await asyncio.sleep(.5)
         if observed_count - warm_count != 1:
             raise RuntimeError('Warm-up metrics missing or concurrent inference traffic detected')
-        for length in [128,512,1024,1536]:
+        for length in args.lengths:
             times=[]
             for trial in range(args.repeats):
                 prompt = uuid.uuid4().hex + ' ' + 'Distributed systems coordinate workers. '*400
@@ -98,4 +98,6 @@ if __name__=='__main__':
     parser.add_argument('--url',default='http://127.0.0.1:8001')
     parser.add_argument('--output',default='config/calibration-local.json')
     parser.add_argument('--repeats',type=int,default=2)
+    parser.add_argument('--lengths',type=int,nargs='+',default=[128,512,1024,1536],
+                        help='Prompt-token lengths to benchmark with cold KV cache')
     asyncio.run(benchmark(parser.parse_args()))

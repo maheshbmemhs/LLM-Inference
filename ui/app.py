@@ -18,6 +18,11 @@ st.markdown("""<style>
 [data-testid="stHeader"]{background:transparent}
 [data-testid="stSidebar"]{background:linear-gradient(180deg,#101c2d 0%,#192b42 100%)}
 [data-testid="stSidebar"] *{color:#e7edf5}
+[data-testid="stSidebar"] [data-testid="stTextInput"] [data-baseweb="input"]{background:#fff!important;border-color:#9eafc3}
+[data-testid="stSidebar"] [data-testid="stTextInput"] input{background:#fff!important;color:#17283d!important;-webkit-text-fill-color:#17283d!important;caret-color:#17283d}
+[data-testid="stSidebar"] [data-testid="stTextInput"] input::placeholder{color:#60758d!important;opacity:1}
+[data-testid="stSidebar"] [data-testid="stTextInput"] [data-baseweb="input"]:focus-within{border-color:#299b89;box-shadow:0 0 0 2px #299b8933}
+[data-testid="stSidebar"] [data-testid="stTextInput"] button,[data-testid="stSidebar"] [data-testid="stTextInput"] button *{color:#52657c!important;fill:#52657c!important}
 [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p{color:#9eafc3}
 [data-testid="stSidebar"] [data-testid="stRadio"] label{border-radius:8px;padding:5px 8px}
 [data-testid="stSidebar"] [data-testid="stVerticalBlockBorderWrapper"]{background:transparent!important;border:0;box-shadow:none}
@@ -127,6 +132,8 @@ def render_trace(trace, include_candidates=True):
  
     st.bar_chart(pd.DataFrame({"Milliseconds": selected["parts_ms"]}), color="#299b89", horizontal=True)
     st.caption(f"Reusable prefix estimate: {selected['cached_tokens']} tokens · {selected['cache_location']} · Calibration: {selected['calibration_source']}")
+    if selected["cache_location"] == "unknown":
+        st.caption("Local vLLM cache hits cannot be predicted before dispatch in this mode; observed hits appear after inference.")
     if selected.get("cache_decision") == "recompute":
         st.caption("Cached blocks were found, but estimated transfer plus warm prefill exceeds recomputation cost.")
     if "observed_cached_tokens" in trace:
@@ -559,12 +566,13 @@ else:
                     st.line_chart(pd.DataFrame({
                         "Predicted TTFT": [r["selected"]["ttft_ms"] for r in completed],
                         "Observed TTFT": [r.get("actual_ttft_ms") for r in completed],
-                    }))
+                    }), color=["#299b89", "#e68a47"])
                     st.caption("Cache reuse · tokens")
                     st.bar_chart(pd.DataFrame({
                         "Predicted reusable": [r["selected"].get("cached_tokens", 0) for r in completed],
                         "Observed cached": [r.get("observed_cached_tokens") or 0 for r in completed],
-                    }))
+                    }), color=["#299b89", "#e68a47"], stack=False)
+                    st.caption("Local vLLM hits are reported after inference; without a cache lookup they are absent from the prediction.")
                 else:
                     st.caption("No completed authenticated requests in the recent trace window.")
 

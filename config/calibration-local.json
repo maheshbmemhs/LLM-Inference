@@ -10,6 +10,18 @@
   "decode_ms": 42.01512875806657,
   "samples": [
     {
+      "prompt_tokens": 32,
+      "cached_tokens": 0,
+      "concurrency": 0,
+      "prefill_ms": 69.58798301639035
+    },
+    {
+      "prompt_tokens": 64,
+      "cached_tokens": 0,
+      "concurrency": 0,
+      "prefill_ms": 78.50108901038766
+    },
+    {
       "prompt_tokens": 128,
       "cached_tokens": 0,
       "concurrency": 0,

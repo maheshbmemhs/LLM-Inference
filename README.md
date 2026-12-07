@@ -93,6 +93,18 @@ curl -N http://127.0.0.1:8000/v1/infer \
 - `POST /v1/requests/{id}/cancel`: authenticated owner-only cancellation for active requests. Anonymous requests cannot be cancelled by request ID.
 - `/metrics`: Prometheus metrics on gateway, controller, and workers.
 
+To show load-test requests in the admin latency and cache charts, create a user in Streamlit, then provide that user's API key to the load test without putting it on the command line:
+
+```bash
+read -rsp 'User API key: ' INFERENCE_LOADTEST_API_KEY; echo
+export INFERENCE_LOADTEST_API_KEY
+"/media/mahesh/New Volume/huggingface-cache/ai-inference-gpu/venv/bin/python" scripts/load_test.py --requests 12 --concurrency 6 --tokens 100
+unset INFERENCE_LOADTEST_API_KEY
+```
+
+Enter the admin key in Streamlit's sidebar and open **Overview** while the gateway is still running. The charts use recent in-memory authenticated traces; anonymous load tests and traces from before a gateway restart will not appear there. The aggregate counters include anonymous traffic.
+The load test uses a readable distributed-systems scenario: the first half of requests have distinct cold prefixes, while the second half share a prefix and ask different questions to exercise KV reuse. Generated answers are for inspection; the script scores latency and throughput, not answer quality.
+
 ### API authentication and state storage
 
 The local development default stores authenticated users, hashed API keys, conversations, and owned inference requests in SQLite at `data/inference.db`; `INFERENCE_DB_PATH` changes that path. `INFERENCE_DATABASE_URL`, if set, must use `sqlite+aiosqlite`. SQLite uses WAL and a busy timeout, but this alone does not provide the required shared state service or cross-gateway fault recovery; those are not yet implemented or validated. `scripts/run_local.sh` applies the migrations before startup. Set `GATEWAY_ADMIN_API_KEY` yourself, or let the launcher generate it once in the ignored, owner-readable `data/admin.key`. To create a user in Streamlit, read that file locally and enter its value in the masked admin field; the key is not printed in service logs. The API returns each new user key only once.

@@ -10,6 +10,17 @@ class Predictor:
 
     def prefill(self, prompt, cached, concurrency):
         points = self.table["samples"]
+        if self.table["source"] == "measured" and cached == 0 and concurrency == 0:
+            cold = sorted((p for p in points if p["cached_tokens"] == 0 and p["concurrency"] == 0),
+                          key=lambda p: p["prompt_tokens"])
+            if cold:
+                if prompt <= cold[0]["prompt_tokens"]:
+                    return cold[0]["prefill_ms"]
+                for lower, upper in zip(cold, cold[1:]):
+                    if prompt <= upper["prompt_tokens"]:
+                        fraction = (prompt - lower["prompt_tokens"]) / (upper["prompt_tokens"] - lower["prompt_tokens"])
+                        return lower["prefill_ms"] + fraction * (upper["prefill_ms"] - lower["prefill_ms"])
+                return cold[-1]["prefill_ms"] * prompt / cold[-1]["prompt_tokens"]
         def distance(p):
             return (math.log2((prompt + 1) / (p["prompt_tokens"] + 1)) ** 2
                     + 4 * (cached / max(prompt, 1) - p["cached_tokens"] / p["prompt_tokens"]) ** 2

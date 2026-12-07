@@ -87,6 +87,15 @@ def test_exact_calibration_point():
     assert predictor.prefill(1024,768,0) == 60
 
 
+def test_short_measured_cold_prefill_interpolates_nearby_samples():
+    predictor = Predictor("config/calibration-local.json")
+    at_32 = predictor.prefill(32, 0, 0)
+    at_64 = predictor.prefill(64, 0, 0)
+    expected = at_32 + (at_64 - at_32) * 6 / 32
+    assert predictor.prefill(38, 0, 0) == pytest.approx(expected)
+    assert predictor.prefill(38, 0, 0) < predictor.prefill(128, 0, 0)
+
+
 def test_single_sequence_wait_does_not_double_count_prefill_contention():
     single = {**model(), "safe_concurrency": 1}
     predictor = Predictor(single["calibration"])
