@@ -2,6 +2,8 @@
 
 SLO-aware inference with a **Streamlit playground and dashboard**, Python gateway/controller/worker services, and optional Kubernetes deployment. The local launcher runs real `Qwen/Qwen2.5-1.5B-Instruct` inference through vLLM on a whole NVIDIA GPU. **DAS and MIG are not required.**
 
+See the standalone [command reference](docs/commands.md) for setup, development, API, validation, deployment, and acceptance-test commands.
+
 ## Start on this laptop
 
 ```bash
