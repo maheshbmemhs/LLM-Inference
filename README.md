@@ -36,6 +36,20 @@ export SUT_MODELS_DIR='<absolute path to staged model directory>'
 
 An existing deployment or state volume is not overwritten by `up`. Workers report actual NVML energy counters when available; unavailable GPU readings are exposed as `NaN`, not synthesized. Request counters and latency histograms are stored in SQLite and locally tested across gateway reconstruction; Docker fault recovery and system-wide hardware metrics remain unverified. The cloud GPU, hardware measurements, compatible vLLM image, and baseline still need agreement and validation.
 
+For a Docker smoke test with the already staged local Qwen2.5-1.5B model, select the local profile instead. It uses `config/models.json` and requires no Qwen3.5 download:
+
+```bash
+export SUT_MODEL_PROFILE=local
+export SUT_GPU_TYPE=rtx-3050-6gb
+export SUT_VLLM_IMAGE='<pinned vLLM image compatible with Qwen2.5>'
+export SUT_MODELS_DIR='/media/mahesh/New Volume/models'
+./sut up --gpu-ids 0
+./sut describe
+curl -i http://127.0.0.1:8000/health
+```
+
+`./sut` still defaults to the contract Qwen3.5-9B profile when `SUT_MODEL_PROFILE` is unset. The shared acceptance suite pins Qwen3.5 model IDs and tokenizers, so a Qwen2.5 local smoke test does **not** establish contract conformance. Docker image storage must have enough space on the external volume before building images. `./sut down` removes this checkout's contract containers and state volume.
+
 For installation on this machine, `bash scripts/setup_local_gpu.sh` creates a Python 3.12 environment and downloads the pinned model. This is a substantial download. All models, dependencies, caches, and temporary download data use the external volume:
 
 | Data | Location |

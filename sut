@@ -17,8 +17,21 @@ INSTANCE_LABEL = "org.llm-inference.checkout=" + hashlib.sha256(str(ROOT).encode
 NETWORK = PREFIX + "-network"
 VOLUME = PREFIX + "-state"
 STATE = PREFIX + "-state-gateway"
-MODEL = "Qwen/Qwen3.5-9B"
-REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+CATALOGS = {
+    "contract": "config/models-contract-gpu.json",
+    "local": "config/models.json",
+}
+
+
+def selected_model():
+    profile = os.environ.get("SUT_MODEL_PROFILE", "contract")
+    catalog_path = CATALOGS.get(profile)
+    if catalog_path is None:
+        raise ValueError(f"Unknown SUT_MODEL_PROFILE {profile!r}; choose contract or local")
+    models = json.loads((ROOT / catalog_path).read_text())["models"]
+    if len(models) != 1:
+        raise ValueError(f"{catalog_path} must contain exactly one model for ./sut")
+    return catalog_path, models[0]
 
 
 def docker(*args):
@@ -56,15 +69,16 @@ def up(gpu_ids):
     ids = [int(part) for part in parts]
     if len(set(ids)) != len(ids):
         raise ValueError("--gpu-ids cannot contain duplicate indices")
+    catalog_path, model = selected_model()
     gpu_type = os.environ.get("SUT_GPU_TYPE")
     image = os.environ.get("SUT_VLLM_IMAGE")
     models_dir = os.environ.get("SUT_MODELS_DIR")
     if not gpu_type or not image or not models_dir:
         raise ValueError("Set SUT_GPU_TYPE, SUT_VLLM_IMAGE, and SUT_MODELS_DIR before up")
     models_dir = Path(models_dir).expanduser().resolve()
-    checkpoint = models_dir / "Qwen--Qwen3.5-9B" / REVISION
+    checkpoint = models_dir / model["repository"].replace("/", "--") / model["revision"]
     marker = checkpoint / ".checkpoint-complete"
-    if not marker.is_file() or marker.read_text().strip() != REVISION:
+    if not marker.is_file() or marker.read_text().strip() != model["revision"]:
         raise ValueError(f"Stage the pinned model and revision marker in {checkpoint}")
     port = int(os.environ.get("SUT_GATEWAY_PORT", "8000"))
     if not 1 <= port <= 65535:
@@ -79,7 +93,7 @@ def up(gpu_ids):
         "entrypoints": [f"http://127.0.0.1:{port}"],
         "metrics_url": f"http://127.0.0.1:{port}/metrics",
         "admin_api_key": secrets.token_urlsafe(32),
-        "model": MODEL,
+        "model": model["id"],
         "components": [
             {"id": f"worker-{i}", "roles": ["worker"], "container": name, "gpus": [gpu]}
             for i, (name, gpu) in enumerate(zip(workers, ids))
@@ -90,7 +104,7 @@ def up(gpu_ids):
     }
     common = [
         "-e", "INFERENCE_MODE=gpu",
-        "-e", "MODEL_CATALOG=config/models-contract-gpu.json",
+        "-e", f"MODEL_CATALOG={catalog_path}",
         "-e", "MODELS_DIR=/models",
         "-e", "HF_HOME=/tmp/huggingface",
         "-e", "HF_HUB_OFFLINE=1",
