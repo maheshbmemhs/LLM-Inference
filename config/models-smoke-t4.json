@@ -1,0 +1,21 @@
+{
+  "models": [
+    {
+      "id": "Qwen/Qwen3.5-2B",
+      "repository": "Qwen/Qwen3.5-2B",
+      "revision": "15852e8c16360a2fea060d615a32b45270f8a8fc",
+      "dtype": "float16",
+      "text_only": true,
+      "gpu_memory_utilization": 0.6,
+      "enforce_eager": true,
+      "context_limit": 4096,
+      "max_output_tokens": 1024,
+      "min_replicas": 1,
+      "max_replicas": 1,
+      "safe_concurrency": 1,
+      "profiles": ["Tesla T4"],
+      "kv_bytes_per_token": 0,
+      "calibration": "config/calibration.json"
+    }
+  ]
+}

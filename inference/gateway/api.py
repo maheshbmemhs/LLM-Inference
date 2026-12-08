@@ -558,6 +558,8 @@ async def infer(body: InferenceRequest, request: Request):
     tokens = token_ids(body.prompt) if g.mode == "simulation" else await asyncio.to_thread(
         g.tokenizers[body.model].apply_chat_template,
         messages, tokenize=True, add_generation_prompt=True)
+    if hasattr(tokens, "input_ids"):
+        tokens = tokens.input_ids
     if not tokens or body.max_tokens > model["max_output_tokens"] or len(tokens) + body.max_tokens > model["context_limit"]:
         raise HTTPException(422, "Prompt/output exceeds model limits or prompt is blank")
     if contract_chat:
@@ -896,6 +898,7 @@ async def infer(body: InferenceRequest, request: Request):
                 else:
                     raise
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                logger.exception("Inference request %s failed", rid)
                 record.update(status="failed", error=f"Inference failed: {type(exc).__name__}")
                 g.counts["failed"] += 1
                 if owner_user_id is not None and not started_persisted:
@@ -909,6 +912,7 @@ async def infer(body: InferenceRequest, request: Request):
                 logger.exception("Could not persist inference result %s", rid)
                 await events.put(sse("error", {"id": rid, "message": record["error"]}))
             finally:
+                job.cancelled = True
                 if watchdog is not None:
                     watchdog.cancel()
                     with suppress(asyncio.CancelledError):

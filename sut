@@ -61,10 +61,15 @@ def up(gpu_ids):
     models_dir = os.environ.get("SUT_MODELS_DIR")
     if not gpu_type or not image or not models_dir:
         raise ValueError("Set SUT_GPU_TYPE, SUT_VLLM_IMAGE, and SUT_MODELS_DIR before up")
+    catalog_name = os.environ.get("SUT_MODEL_CATALOG", "config/models-contract-gpu.json")
+    catalog_models = json.loads((ROOT / catalog_name).read_text())["models"]
+    if len(catalog_models) != 1:
+        raise ValueError("SUT_MODEL_CATALOG must contain exactly one model")
+    model = catalog_models[0]
     models_dir = Path(models_dir).expanduser().resolve()
-    checkpoint = models_dir / "Qwen--Qwen3.5-9B" / REVISION
+    checkpoint = models_dir / model["repository"].replace("/", "--") / model["revision"]
     marker = checkpoint / ".checkpoint-complete"
-    if not marker.is_file() or marker.read_text().strip() != REVISION:
+    if not marker.is_file() or marker.read_text().strip() != model["revision"]:
         raise ValueError(f"Stage the pinned model and revision marker in {checkpoint}")
     port = int(os.environ.get("SUT_GATEWAY_PORT", "8000"))
     if not 1 <= port <= 65535:
@@ -79,7 +84,7 @@ def up(gpu_ids):
         "entrypoints": [f"http://127.0.0.1:{port}"],
         "metrics_url": f"http://127.0.0.1:{port}/metrics",
         "admin_api_key": secrets.token_urlsafe(32),
-        "model": MODEL,
+        "model": model["id"],
         "components": [
             {"id": f"worker-{i}", "roles": ["worker"], "container": name, "gpus": [gpu]}
             for i, (name, gpu) in enumerate(zip(workers, ids))
@@ -90,7 +95,7 @@ def up(gpu_ids):
     }
     common = [
         "-e", "INFERENCE_MODE=gpu",
-        "-e", "MODEL_CATALOG=config/models-contract-gpu.json",
+        "-e", f"MODEL_CATALOG={catalog_name}",
         "-e", "MODELS_DIR=/models",
         "-e", "HF_HOME=/tmp/huggingface",
         "-e", "HF_HUB_OFFLINE=1",

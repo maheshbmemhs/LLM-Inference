@@ -49,6 +49,8 @@ async def stream_generation(body, request, client, mode, mooncake, vllm_url):
             if not line.startswith("data: "):
                 continue
             item = json.loads(line[6:])
+            if item.get("error"):
+                raise RuntimeError("vLLM completion stream failed")
             for choice in item.get("choices", []):
                 if choice.get("finish_reason") in {"stop", "length"}:
                     finish_reason = choice["finish_reason"]

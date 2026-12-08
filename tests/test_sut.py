@@ -58,6 +58,27 @@ def test_sut_refuses_duplicate_gpus_and_existing_volume(sut, monkeypatch, tmp_pa
         sut.up("0")
 
 
+def test_sut_uses_selected_smoke_catalog(sut, monkeypatch, tmp_path):
+    model = json.loads((sut.ROOT / "config/models-smoke-t4.json").read_text())["models"][0]
+    checkpoint = tmp_path / "Qwen--Qwen3.5-2B" / model["revision"]
+    checkpoint.mkdir(parents=True)
+    (checkpoint / ".checkpoint-complete").write_text(model["revision"])
+    monkeypatch.setenv("SUT_MODELS_DIR", str(tmp_path))
+    monkeypatch.setenv("SUT_GPU_TYPE", "Tesla T4")
+    monkeypatch.setenv("SUT_VLLM_IMAGE", "vllm/example:version")
+    monkeypatch.setenv("SUT_MODEL_CATALOG", "config/models-smoke-t4.json")
+    calls = []
+    monkeypatch.setattr(sut, "docker", lambda *args: calls.append(args) or "")
+
+    sut.up("0")
+
+    runs = [call for call in calls if call[0] == "run"]
+    assert all("MODEL_CATALOG=config/models-smoke-t4.json" in call for call in runs)
+    state = next(call for call in runs if sut.STATE in call)
+    description = json.loads(next(part for part in state if part.startswith("SUT_DESCRIPTION=")).split("=", 1)[1])
+    assert description["model"] == "Qwen/Qwen3.5-2B"
+
+
 def test_sut_down_only_selects_owned_resources(sut, monkeypatch):
     calls = []
 

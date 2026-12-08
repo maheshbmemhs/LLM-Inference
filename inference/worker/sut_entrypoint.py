@@ -23,6 +23,12 @@ def main():
         [sys.executable, "-m", "uvicorn", "inference.worker:app",
          "--host", "0.0.0.0", "--port", "8100", "--http", "h11"],
     ]
+    if model.get("text_only"):
+        commands[0].append("--language-model-only")
+    if model.get("gpu_memory_utilization") is not None:
+        commands[0].extend(["--gpu-memory-utilization", str(model["gpu_memory_utilization"])])
+    if model.get("enforce_eager"):
+        commands[0].append("--enforce-eager")
     processes = []
 
     def stop(_signal, _frame):

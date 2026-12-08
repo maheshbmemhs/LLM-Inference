@@ -4,7 +4,8 @@ WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY pyproject.toml ./
 COPY inference ./inference
+RUN pip install --ignore-installed blinker==1.9.0
 RUN pip install . nvidia-ml-py==12.575.51
 COPY config ./config
 ENTRYPOINT []
-CMD ["python", "-m", "inference.worker.sut_entrypoint"]
+CMD ["python3", "-m", "inference.worker.sut_entrypoint"]
