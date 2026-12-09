@@ -13,23 +13,21 @@ Open **http://127.0.0.1:8501**. API documentation: http://127.0.0.1:8000/docs. W
 
 The RTX 3050 6GB configuration uses FP16, a 2,048-token total context, at most 2,000 output tokens, and one active inference request. A 2,000-token output fits only when the tokenized prompt, including its chat template, uses at most 48 tokens. Additional requests wait in the gateway's EDF queue. One physical GPU means one real replica: the controller reports capacity pressure rather than inventing additional GPU capacity. The catalog and control plane retain support for additional models and GPU nodes.
 
-This laptop configuration is separate from the shared System Contract v0.2 target. Measured runs must use the agreed Qwen3.5-9B or Qwen3.5-27B revision, tokenizer, dtype, and cloud GPU type. The contract's Qwen3.5-2B revision is development-only; the current local Qwen2.5 catalog and synthetic simulation are not evidence of contract or GPU conformance.
+This laptop configuration is separate from the shared System Contract v0.5 target. Measured runs must use the agreed Qwen3.5-9B or Qwen3.5-27B revision, tokenizer, dtype, and cloud GPU type. The contract's Qwen3.5-2B revision is development-only; the current local Qwen2.5 catalog and synthetic simulation are not evidence of contract or GPU conformance.
 
-The selected measured model is `Qwen/Qwen3.5-9B` at revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a`; the cloud GPU model remains undecided. The separate `config/models-contract-gpu.json` records that choice but is not a validated deployment: the existing vLLM 0.10.2 setup predates Qwen3.5 support, and its calibration is synthetic. Do not use it for measurements.
+The selected measured model is `Qwen/Qwen3.5-9B` at revision `c202236235762e1c871ad0ccb60c8ee5ba337b9a`. The contract launcher pins the same vLLM 0.34.0 image as the shared baseline. Its calibration is synthetic, so measured performance and fault recovery still require validation on the target GPU.
 
-For CPU development only, `config/models-contract-cpu.json` pins `Qwen/Qwen3.5-2B` at `15852e8c16360a2fea060d615a32b45270f8a8fc`. In a separate environment install `pip install . -r config/requirements-cpu.txt`, stage that exact snapshot under `$MODELS_DIR/Qwen--Qwen3.5-2B/15852e8c16360a2fea060d615a32b45270f8a8fc` with `.checkpoint-complete` containing the revision, and run `python scripts/dev.py --cpu`. This uses a real CPU model, not simulation; it has not yet been tested with the model weights. CPU inference is not a measured benchmark. Both contract catalogs use synthetic routing estimates, not measured GPU calibration.
+For CPU development only, `./sut up` without `--gpu-ids` selects `Qwen/Qwen3.5-2B` at `15852e8c16360a2fea060d615a32b45270f8a8fc` from `MODEL_CACHE`. CPU inference is not a measured benchmark. Both contract catalogs use synthetic routing estimates, not measured GPU calibration.
 
 ### Contract deployment (experimental)
 
-`./sut` starts one SQLite-owning gateway/state container, one controller, and one restartable worker container per requested GPU. The database is in a Docker volume, not copied between gateways. `down` removes only resources labeled for this checkout, including its state volume; the externally staged, read-only model files are never deleted. This deployment and its recovery paths have **not** been validated with Docker or NVIDIA hardware.
+`./sut` starts one SQLite-owning gateway/state container, one controller, and one restartable worker container per requested GPU. The database is in a Docker volume, not copied between gateways. `down` removes only resources labeled for this checkout, including its state volume; the read-only model cache is never deleted. On an NVIDIA A10G, all 21 shared v0.5 acceptance tests passed, including component crashes and a fresh deployment from the model cache. Multi-GPU scaling, the CPU development model, and measured performance remain unvalidated.
 
-Before trying it, choose the agreed GPU type and a Qwen3.5-compatible, version-pinned vLLM image; use that same vLLM version for the plain-vLLM baseline. Stage the 9B snapshot at `$SUT_MODELS_DIR/Qwen--Qwen3.5-9B/c202236235762e1c871ad0ccb60c8ee5ba337b9a` with `.checkpoint-complete` containing that revision.
+`MODEL_CACHE` must point to a Hugging Face hub cache containing the pinned snapshot at `models--Qwen--Qwen3.5-9B/snapshots/c202236235762e1c871ad0ccb60c8ee5ba337b9a`. The cache is mounted read-only and the launcher never downloads weights. The GPU profile defaults to the name reported by `nvidia-smi`.
 
 ```bash
-export SUT_GPU_TYPE='<agreed GPU model>'
-export SUT_VLLM_IMAGE='<Qwen3.5-compatible vLLM image and exact version>'
-export SUT_MODELS_DIR='<absolute path to staged model directory>'
-./sut up --gpu-ids 0,1
+export MODEL_CACHE=/opt/dlami/nvme/model-cache
+./sut up --gpu-ids 0
 ./sut describe
 ./sut down
 ```

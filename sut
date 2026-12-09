@@ -19,6 +19,10 @@ VOLUME = PREFIX + "-state"
 STATE = PREFIX + "-state-gateway"
 MODEL = "Qwen/Qwen3.5-9B"
 REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+DEV_MODEL = "Qwen/Qwen3.5-2B"
+DEV_REVISION = "15852e8c16360a2fea060d615a32b45270f8a8fc"
+GPU_IMAGE = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1"
+CPU_IMAGE = "vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4"
 
 
 def docker(*args):
@@ -49,23 +53,49 @@ def down():
         docker("network", "rm", network)
 
 
-def up(gpu_ids):
-    parts = gpu_ids.split(",")
-    if not parts or any(not part.isascii() or not part.isdigit() for part in parts):
-        raise ValueError("--gpu-ids must be a comma-separated list of GPU indices")
-    ids = [int(part) for part in parts]
-    if len(set(ids)) != len(ids):
-        raise ValueError("--gpu-ids cannot contain duplicate indices")
-    gpu_type = os.environ.get("SUT_GPU_TYPE")
-    image = os.environ.get("SUT_VLLM_IMAGE")
-    models_dir = os.environ.get("SUT_MODELS_DIR")
-    if not gpu_type or not image or not models_dir:
-        raise ValueError("Set SUT_GPU_TYPE, SUT_VLLM_IMAGE, and SUT_MODELS_DIR before up")
-    models_dir = Path(models_dir).expanduser().resolve()
-    checkpoint = models_dir / "Qwen--Qwen3.5-9B" / REVISION
-    marker = checkpoint / ".checkpoint-complete"
-    if not marker.is_file() or marker.read_text().strip() != REVISION:
-        raise ValueError(f"Stage the pinned model and revision marker in {checkpoint}")
+def up(gpu_ids=None):
+    ids = []
+    if gpu_ids is not None:
+        parts = gpu_ids.split(",")
+        if not parts or any(not part.isascii() or not part.isdigit() for part in parts):
+            raise ValueError("--gpu-ids must be a comma-separated list of GPU indices")
+        ids = [int(part) for part in parts]
+        if len(set(ids)) != len(ids):
+            raise ValueError("--gpu-ids cannot contain duplicate indices")
+        try:
+            available = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
+                text=True, capture_output=True, check=True,
+            ).stdout.splitlines()
+        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+            raise ValueError("Requested GPUs are unavailable") from exc
+        gpu_names = {}
+        for line in available:
+            index, _, name = line.partition(", ")
+            gpu_names[int(index)] = name
+        for gpu in ids:
+            if gpu not in gpu_names:
+                raise ValueError(f"GPU {gpu} is unavailable")
+        types = {gpu_names[gpu] for gpu in ids}
+        if len(types) != 1:
+            raise ValueError("All requested GPUs must be the same model")
+        gpu_type = types.pop()
+        if os.environ.get("SUT_GPU_TYPE", gpu_type) != gpu_type:
+            raise ValueError("SUT_GPU_TYPE does not match the requested GPU model")
+    else:
+        gpu_type = "cpu"
+    image = GPU_IMAGE if ids else CPU_IMAGE
+    model_id, revision = (MODEL, REVISION) if ids else (DEV_MODEL, DEV_REVISION)
+    cache_value = os.environ.get("MODEL_CACHE")
+    if not cache_value:
+        raise ValueError("MODEL_CACHE must be set to an absolute Hugging Face hub cache path")
+    cache = Path(cache_value).expanduser()
+    if not cache.is_absolute():
+        raise ValueError("MODEL_CACHE must be an absolute path")
+    cache = cache.resolve()
+    checkpoint = cache / ("models--" + model_id.replace("/", "--")) / "snapshots" / revision
+    if not checkpoint.is_dir() or not (checkpoint / "config.json").is_file():
+        raise ValueError(f"MODEL_CACHE lacks the pinned snapshot at {checkpoint}")
     port = int(os.environ.get("SUT_GATEWAY_PORT", "8000"))
     if not 1 <= port <= 65535:
         raise ValueError("SUT_GATEWAY_PORT must be between 1 and 65535")
@@ -74,28 +104,29 @@ def up(gpu_ids):
     if VOLUME in docker("volume", "ls", "-q", "--filter", f"name={VOLUME}").splitlines():
         raise RuntimeError(f"Volume {VOLUME} already exists; refusing to reuse or remove it")
 
-    workers = [f"{PREFIX}-worker-{i}" for i in range(len(ids))]
+    worker_specs = [(f"{PREFIX}-worker-{i}", gpu) for i, gpu in enumerate(ids)] if ids else [(f"{PREFIX}-worker-0", None)]
     description = {
         "entrypoints": [f"http://127.0.0.1:{port}"],
         "metrics_url": f"http://127.0.0.1:{port}/metrics",
         "admin_api_key": secrets.token_urlsafe(32),
-        "model": MODEL,
+        "model": model_id,
         "components": [
-            {"id": f"worker-{i}", "roles": ["worker"], "container": name, "gpus": [gpu]}
-            for i, (name, gpu) in enumerate(zip(workers, ids))
+            {"id": f"worker-{i}", "roles": ["worker"], "container": name, "gpus": [gpu] if gpu is not None else []}
+            for i, (name, gpu) in enumerate(worker_specs)
         ] + [
             {"id": "state-gateway-0", "roles": ["state", "gateway"], "container": STATE, "gpus": []},
             {"id": "controller-0", "roles": ["other"], "container": PREFIX + "-controller", "gpus": []},
         ],
     }
     common = [
-        "-e", "INFERENCE_MODE=gpu",
-        "-e", "MODEL_CATALOG=config/models-contract-gpu.json",
-        "-e", "MODELS_DIR=/models",
+        "-e", f"INFERENCE_MODE={'gpu' if ids else 'cpu'}",
+        "-e", f"MODEL_CATALOG=config/models-contract-{'gpu' if ids else 'cpu'}.json",
+        "-e", "MODEL_CACHE=/model-cache",
+        "-e", "HF_HUB_CACHE=/model-cache",
         "-e", "HF_HOME=/tmp/huggingface",
         "-e", "HF_HUB_OFFLINE=1",
-        "-e", f"MIN_REPLICAS_OVERRIDE={len(ids)}",
-        "-e", f"MAX_REPLICAS_OVERRIDE={len(ids)}",
+        "-e", f"MIN_REPLICAS_OVERRIDE={len(worker_specs)}",
+        "-e", f"MAX_REPLICAS_OVERRIDE={len(worker_specs)}",
         "-e", f"GPU_PROFILE_OVERRIDE={gpu_type}",
     ]
     network_created = volume_created = False
@@ -107,13 +138,14 @@ def up(gpu_ids):
         network_created = True
         docker("volume", "create", "--label", LABEL, "--label", INSTANCE_LABEL, VOLUME)
         volume_created = True
-        for name, gpu in zip(workers, ids):
+        for name, gpu in worker_specs:
+            gpu_args = ["--gpus", f"device={gpu}", "-e", f"HOST_GPU_INDEX={gpu}"] if gpu is not None else []
+            command = [] if gpu is not None else ["uvicorn", "inference.worker:app", "--host", "0.0.0.0", "--port", "8100", "--http", "h11"]
             docker("run", "-d", "--name", name, "--label", LABEL, "--label", INSTANCE_LABEL, "--network", NETWORK,
-                   "--restart", "unless-stopped", "--gpus", f"device={gpu}",
-                   "--mount", f"type=bind,src={models_dir},dst=/models,readonly",
-                   "-e", f"HOST_GPU_INDEX={gpu}",
-                   *common, PREFIX + "-worker-image")
-        endpoints = ",".join(f"http://{name}:8100" for name in workers)
+                   "--restart", "unless-stopped", "--ipc=host", *gpu_args,
+                   "--mount", f"type=bind,src={cache},dst=/model-cache,readonly",
+                   *common, PREFIX + "-worker-image", *command)
+        endpoints = ",".join(f"http://{name}:8100" for name, _ in worker_specs)
         docker("run", "-d", "--name", PREFIX + "-controller", "--label", LABEL, "--label", INSTANCE_LABEL,
                "--network", NETWORK, "--restart", "unless-stopped",
                "-e", f"WORKER_ENDPOINTS={endpoints}", "-e", "SUT_COMPONENT_IDS=1",
@@ -123,7 +155,7 @@ def up(gpu_ids):
         docker("run", "-d", "--name", STATE, "--label", LABEL, "--label", INSTANCE_LABEL, "--network", NETWORK,
                "--restart", "unless-stopped", "-p", f"127.0.0.1:{port}:8000",
                "--mount", f"type=volume,src={VOLUME},dst=/state",
-               "--mount", f"type=bind,src={models_dir},dst=/models,readonly",
+               "--mount", f"type=bind,src={cache},dst=/model-cache,readonly",
                "-e", "INFERENCE_DB_PATH=/state/inference.db",
                "-e", f"GATEWAY_ADMIN_API_KEY={description['admin_api_key']}",
                "-e", f"SUT_DESCRIPTION={json.dumps(description, separators=(',', ':'))}",
@@ -155,7 +187,7 @@ def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("up")
-    start.add_argument("--gpu-ids", required=True)
+    start.add_argument("--gpu-ids")
     commands.add_parser("down")
     commands.add_parser("describe")
     args = parser.parse_args()

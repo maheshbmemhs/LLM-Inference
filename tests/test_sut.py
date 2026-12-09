@@ -15,12 +15,13 @@ def sut():
 
 
 def test_sut_creates_single_sqlite_owner_and_requested_gpu_workers(sut, monkeypatch, tmp_path):
-    checkpoint = tmp_path / "Qwen--Qwen3.5-9B" / sut.REVISION
+    checkpoint = tmp_path / "models--Qwen--Qwen3.5-9B" / "snapshots" / sut.REVISION
     checkpoint.mkdir(parents=True)
-    (checkpoint / ".checkpoint-complete").write_text(sut.REVISION)
-    monkeypatch.setenv("SUT_MODELS_DIR", str(tmp_path))
+    (checkpoint / "config.json").write_text("{}")
+    monkeypatch.setenv("MODEL_CACHE", str(tmp_path))
     monkeypatch.setenv("SUT_GPU_TYPE", "chosen-gpu")
     monkeypatch.setenv("SUT_VLLM_IMAGE", "vllm/example:version")
+    monkeypatch.setattr(sut.subprocess, "run", lambda *a, **k: type("Result", (), {"stdout": "3, chosen-gpu\n7, chosen-gpu\n"})())
     calls = []
 
     def docker(*args):
@@ -47,15 +48,38 @@ def test_sut_creates_single_sqlite_owner_and_requested_gpu_workers(sut, monkeypa
 def test_sut_refuses_duplicate_gpus_and_existing_volume(sut, monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="duplicate"):
         sut.up("1,1")
-    checkpoint = tmp_path / "Qwen--Qwen3.5-9B" / sut.REVISION
+    checkpoint = tmp_path / "models--Qwen--Qwen3.5-9B" / "snapshots" / sut.REVISION
     checkpoint.mkdir(parents=True)
-    (checkpoint / ".checkpoint-complete").write_text(sut.REVISION)
-    monkeypatch.setenv("SUT_MODELS_DIR", str(tmp_path))
+    (checkpoint / "config.json").write_text("{}")
+    monkeypatch.setenv("MODEL_CACHE", str(tmp_path))
     monkeypatch.setenv("SUT_GPU_TYPE", "chosen-gpu")
     monkeypatch.setenv("SUT_VLLM_IMAGE", "vllm/example:version")
+    monkeypatch.setattr(sut.subprocess, "run", lambda *a, **k: type("Result", (), {"stdout": "0, chosen-gpu\n"})())
     monkeypatch.setattr(sut, "docker", lambda *args: sut.VOLUME if args[:2] == ("volume", "ls") else "")
     with pytest.raises(RuntimeError, match="refusing to reuse"):
         sut.up("0")
+
+
+def test_sut_requires_model_cache_and_uses_cpu_without_gpu_ids(sut, monkeypatch, tmp_path):
+    monkeypatch.delenv("MODEL_CACHE", raising=False)
+    with pytest.raises(ValueError, match="MODEL_CACHE"):
+        sut.up()
+    checkpoint = tmp_path / "models--Qwen--Qwen3.5-2B" / "snapshots" / sut.DEV_REVISION
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "config.json").write_text("{}")
+    monkeypatch.setenv("MODEL_CACHE", str(tmp_path))
+    calls = []
+    monkeypatch.setattr(sut, "docker", lambda *args: calls.append(args) or "")
+    sut.up()
+    runs = [call for call in calls if call[0] == "run"]
+    workers = [call for call in runs if sut.PREFIX + "-worker-0" in call]
+    assert len(workers) == 1
+    assert "--gpus" not in workers[0]
+    assert f"type=bind,src={tmp_path},dst=/model-cache,readonly" in workers[0]
+    state = next(call for call in runs if sut.STATE in call)
+    description = json.loads(next(part for part in state if part.startswith("SUT_DESCRIPTION=")).split("=", 1)[1])
+    assert description["model"] == sut.DEV_MODEL
+    assert description["components"][0]["gpus"] == []
 
 
 def test_sut_down_only_selects_owned_resources(sut, monkeypatch):

@@ -2,6 +2,7 @@
 
 import asyncio
 import heapq
+import logging
 from dataclasses import dataclass, field
 
 
@@ -29,9 +30,16 @@ class EDFScheduler:
             held = []
             while g.queue:
                 job = heapq.heappop(g.queue)
-                if job.cancelled or job.assigned.cancelled():
+                if job.cancelled or job.assigned.cancelled() or job.id not in g.live:
                     continue
-                route = await g.router.select(job)
+                try:
+                    route = await g.router.select(job)
+                except Exception:
+                    logging.getLogger(__name__).exception("Could not route request %s", job.id)
+                    job.cancelled = True
+                    if not job.assigned.done():
+                        job.assigned.set_exception(RuntimeError("Request routing failed"))
+                    continue
                 if job.cancelled or job.assigned.done():
                     continue
                 if route is None:

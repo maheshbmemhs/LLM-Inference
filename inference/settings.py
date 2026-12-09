@@ -45,6 +45,10 @@ def catalog():
 
 
 def model_path(model):
+    if os.getenv("MODEL_CACHE"):
+        return (Path(os.environ["MODEL_CACHE"])
+                / ("models--" + model["repository"].replace("/", "--"))
+                / "snapshots" / model["revision"])
     return MODELS_DIR / model["repository"].replace("/", "--") / model["revision"]
 
 

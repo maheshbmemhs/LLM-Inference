@@ -21,10 +21,8 @@ class CpuEngine:
         ):
             raise ValueError("CPU mode requires the contract development model and revision")
         path = model_path(model)
-        if not (path / ".checkpoint-complete").is_file() or (
-            path / ".checkpoint-complete"
-        ).read_text().strip() != model["revision"]:
-            raise RuntimeError(f"CPU model revision is not staged at {path}")
+        if not path.is_dir() or not (path / "config.json").is_file():
+            raise RuntimeError(f"CPU model revision is not in MODEL_CACHE at {path}")
         self.torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(str(path), local_files_only=True)
         self.model = Qwen3_5ForConditionalGeneration.from_pretrained(

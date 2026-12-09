@@ -120,7 +120,7 @@ async def test_worker_rejects_truncated_model_stream():
     from inference.worker.engine import stream_generation
 
     transport = httpx.MockTransport(lambda _request: httpx.Response(
-        200, text='data: {"choices":[{"text":"partial"}]}\n\n'
+        200, text='data: {"choices":[{"text":"", "token_ids":[]}]}\n\n'
     ))
     async with httpx.AsyncClient(transport=transport) as client:
         body = {"model": "model", "prompt": "hello", "max_tokens": 1}

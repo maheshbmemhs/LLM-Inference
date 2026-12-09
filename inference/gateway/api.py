@@ -10,6 +10,7 @@ import secrets
 import time
 import uuid
 from collections import Counter, OrderedDict, deque
+from collections.abc import Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import NoReturn
@@ -263,15 +264,19 @@ async def models(request: Request, details: bool = False):
 
 
 async def watch_worker(gateway, job, replica, producer):
+    failures = 0
     while True:
-        await asyncio.sleep(2)
+        await asyncio.sleep(1)
         try:
-            response = await gateway.client.get(replica["endpoint"] + "/health", timeout=2)
+            response = await gateway.client.get(replica["endpoint"] + "/health", timeout=3)
             response.raise_for_status()
+            failures = 0
         except httpx.HTTPError:
-            job.worker_failed = True
-            producer.cancel()
-            return
+            failures += 1
+            if failures >= 2:
+                job.worker_failed = True
+                producer.cancel()
+                return
 
 
 def _chat_error(status_code: int, code: str, message: str) -> NoReturn:
@@ -557,7 +562,9 @@ async def infer(body: InferenceRequest, request: Request):
     )
     tokens = token_ids(body.prompt) if g.mode == "simulation" else await asyncio.to_thread(
         g.tokenizers[body.model].apply_chat_template,
-        messages, tokenize=True, add_generation_prompt=True)
+        messages, tokenize=True, add_generation_prompt=True, enable_thinking=False)
+    if isinstance(tokens, Mapping):
+        tokens = tokens["input_ids"]
     if not tokens or body.max_tokens > model["max_output_tokens"] or len(tokens) + body.max_tokens > model["context_limit"]:
         raise HTTPException(422, "Prompt/output exceeds model limits or prompt is blank")
     if contract_chat:
@@ -804,6 +811,7 @@ async def infer(body: InferenceRequest, request: Request):
                         if owner_user_id is None and await request.is_disconnected():
                             raise asyncio.CancelledError()
                         if time.monotonic() - arrival > g.queue_timeout:
+                            job.cancelled = True
                             record["status"] = "running"
                             if owner_user_id is not None:
                                 await persist(status="running", started_at=utcnow())
@@ -896,6 +904,7 @@ async def infer(body: InferenceRequest, request: Request):
                 else:
                     raise
             except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+                logger.exception("Inference request %s failed", rid)
                 record.update(status="failed", error=f"Inference failed: {type(exc).__name__}")
                 g.counts["failed"] += 1
                 if owner_user_id is not None and not started_persisted:
