@@ -1,9 +1,9 @@
 {
   "models": [
     {
-      "id": "Qwen/Qwen3.5-9B",
-      "repository": "Qwen/Qwen3.5-9B",
-      "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+      "id": "Qwen/Qwen3.5-2B",
+      "repository": "Qwen/Qwen3.5-2B",
+      "revision": "15852e8c16360a2fea060d615a32b45270f8a8fc",
       "dtype": "bfloat16",
       "context_limit": 4096,
       "max_output_tokens": 1024,

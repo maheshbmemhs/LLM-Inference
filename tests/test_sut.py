@@ -15,7 +15,7 @@ def sut():
 
 
 def test_sut_creates_single_sqlite_owner_and_requested_gpu_workers(sut, monkeypatch, tmp_path):
-    checkpoint = tmp_path / "models--Qwen--Qwen3.5-9B" / "snapshots" / sut.REVISION
+    checkpoint = tmp_path / "models--Qwen--Qwen3.5-2B" / "snapshots" / sut.REVISION
     checkpoint.mkdir(parents=True)
     (checkpoint / "config.json").write_text("{}")
     monkeypatch.setenv("MODEL_CACHE", str(tmp_path))
@@ -48,7 +48,7 @@ def test_sut_creates_single_sqlite_owner_and_requested_gpu_workers(sut, monkeypa
 def test_sut_refuses_duplicate_gpus_and_existing_volume(sut, monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="duplicate"):
         sut.up("1,1")
-    checkpoint = tmp_path / "models--Qwen--Qwen3.5-9B" / "snapshots" / sut.REVISION
+    checkpoint = tmp_path / "models--Qwen--Qwen3.5-2B" / "snapshots" / sut.REVISION
     checkpoint.mkdir(parents=True)
     (checkpoint / "config.json").write_text("{}")
     monkeypatch.setenv("MODEL_CACHE", str(tmp_path))
@@ -102,3 +102,34 @@ def test_sut_down_only_selects_owned_resources(sut, monkeypatch):
     }]
     assert all(f"label={sut.INSTANCE_LABEL}" in call for call in selections)
     assert ("volume", "rm", sut.VOLUME) in calls
+
+
+def test_sut_describe_reports_current_host_pids(sut, monkeypatch):
+    components = [
+        {"id": "worker-0", "roles": ["worker"], "container": sut.PREFIX + "-worker-0", "gpus": [0]},
+        {"id": "state-gateway-0", "roles": ["state", "gateway"], "container": sut.STATE, "gpus": []},
+    ]
+    environment = ["SUT_DESCRIPTION=" + json.dumps({"components": components})]
+    pids = {components[0]["container"]: 41001, sut.STATE: 41002}
+
+    def docker(*args):
+        if args[2] == "{{json .Config.Labels}}":
+            return json.dumps({"org.llm-inference.contract": "1",
+                               "org.llm-inference.checkout": sut.INSTANCE_LABEL.split("=", 1)[1]})
+        if args[2] == "{{json .Config.Env}}":
+            return json.dumps(environment)
+        if args[2] == "{{.State.Pid}}":
+            return str(pids[args[3]])
+        raise AssertionError(args)
+
+    monkeypatch.setattr(sut, "docker", docker)
+    first = sut.describe()["components"]
+    assert [component["pid"] for component in first] == [41001, 41002]
+    assert all("container" not in component for component in first)
+
+    pids[components[0]["container"]] = 42001
+    assert sut.describe()["components"][0]["pid"] == 42001
+
+    pids[components[0]["container"]] = 0
+    with pytest.raises(RuntimeError, match="not running"):
+        sut.describe()

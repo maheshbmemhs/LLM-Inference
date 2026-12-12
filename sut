@@ -17,10 +17,10 @@ INSTANCE_LABEL = "org.llm-inference.checkout=" + hashlib.sha256(str(ROOT).encode
 NETWORK = PREFIX + "-network"
 VOLUME = PREFIX + "-state"
 STATE = PREFIX + "-state-gateway"
-MODEL = "Qwen/Qwen3.5-9B"
-REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
-DEV_MODEL = "Qwen/Qwen3.5-2B"
-DEV_REVISION = "15852e8c16360a2fea060d615a32b45270f8a8fc"
+MODEL = "Qwen/Qwen3.5-2B"
+REVISION = "15852e8c16360a2fea060d615a32b45270f8a8fc"
+DEV_MODEL = MODEL
+DEV_REVISION = REVISION
 GPU_IMAGE = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1"
 CPU_IMAGE = "vllm/vllm-openai-cpu:v0.34.0@sha256:1640fdc27ae499572f611ffd4dc55e0b07ce97608f33566d5834c98671b115d4"
 
@@ -179,7 +179,14 @@ def describe():
     environment = json.loads(docker("inspect", "-f", "{{json .Config.Env}}", STATE))
     for value in environment:
         if value.startswith("SUT_DESCRIPTION="):
-            return json.loads(value.removeprefix("SUT_DESCRIPTION="))
+            description = json.loads(value.removeprefix("SUT_DESCRIPTION="))
+            for component in description["components"]:
+                container = component.pop("container")
+                pid = int(docker("inspect", "-f", "{{.State.Pid}}", container))
+                if pid <= 0:
+                    raise RuntimeError(f"Component {component['id']} is not running")
+                component["pid"] = pid
+            return description
     raise RuntimeError("Deployment description is missing")
 
 
